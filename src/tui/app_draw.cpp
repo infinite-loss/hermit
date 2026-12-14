@@ -121,6 +121,8 @@ void App::drawHeader() {
       if (const ModelConfig* m = p->findModel(model.model); m && m->contextWindow > 0)
         right += " · " + std::to_string(usage_.totalTokens * 100 / m->contextWindow) + "%";
   }
+  if (const SandboxConfig& sb = engine_.config().sandbox; sb.enabled)
+    right = std::string(sb.network ? "⬡ sandbox+net" : "⬡ sandbox") + (right.empty() ? "" : "  ") + right;
   const int rightW = utf8::width(right);
   int cx = screen_.put(2, 0, "# ", fgStyle(theme_->textMuted));
   screen_.put(cx, 0, utf8::truncate(title_.empty() ? "New session" : title_, std::max(8, W - rightW - 8)), fgStyle(theme_->text).withBold());

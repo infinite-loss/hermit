@@ -34,6 +34,8 @@ class OpenAiClient : public LlmClient {
   // Exposed for tests.
   Json buildBody(const ChatRequest& request) const;
   static Json messageToWire(const Message& message);
+  static Json messagesToWire(const std::vector<Message>& messages);
+  static void appendImageParts(Json& parts, const std::vector<ImagePart>& images);
   static std::string errorMessage(int status, std::string_view body);
 
  private:

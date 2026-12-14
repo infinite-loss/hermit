@@ -33,6 +33,11 @@ Json Message::toJson() const {
   }
   if (!toolCallId.empty()) j.set("toolCallId", toolCallId);
   if (!meta.isNull()) j.set("meta", meta);
+  if (!images.empty()) {
+    Json arr = Json::array();
+    for (const auto& im : images) arr.push(Json::object().set("mimeType", im.mimeType).set("data", im.data).set("label", im.label));
+    j.set("images", std::move(arr));
+  }
   return j;
 }
 
@@ -45,6 +50,9 @@ Message Message::fromJson(const Json& j) {
     m.toolCalls.push_back({c["id"].asString(), c["name"].asString(), c["arguments"].asString()});
   m.toolCallId = j["toolCallId"].asString();
   m.meta = j["meta"];
+  for (const auto& im : j["images"].items())
+    if (im["data"].isString() && im["mimeType"].isString())
+      m.images.push_back({im["mimeType"].asString(), im["data"].asString(), im["label"].asString()});
   return m;
 }
 
@@ -157,17 +165,53 @@ Json OpenAiClient::messageToWire(const Message& m) {
       j.set("tool_call_id", m.toolCallId);
       j.set("content", m.content);
       break;
-    default: j.set("content", m.content);
+    default:
+      if (m.images.empty()) {
+        j.set("content", m.content);
+      } else {
+        Json parts = Json::array();
+        if (!m.content.empty()) parts.push(Json::object().set("type", "text").set("text", m.content));
+        appendImageParts(parts, m.images);
+        j.set("content", std::move(parts));
+      }
   }
   return j;
+}
+
+void OpenAiClient::appendImageParts(Json& parts, const std::vector<ImagePart>& images) {
+  for (const auto& im : images) {
+    if (!im.label.empty()) parts.push(Json::object().set("type", "text").set("text", "[image: " + im.label + "]"));
+    parts.push(Json::object().set("type", "image_url").set(
+        "image_url", Json::object().set("url", "data:" + im.mimeType + ";base64," + im.data)));
+  }
+}
+
+Json OpenAiClient::messagesToWire(const std::vector<Message>& messages) {
+  // The OpenAI API only allows text in tool results, so images returned by
+  // tools follow the batch of tool results as one user message.
+  Json out = Json::array();
+  std::vector<ImagePart> pending;
+  auto flush = [&] {
+    if (pending.empty()) return;
+    Json parts = Json::array();
+    parts.push(Json::object().set("type", "text").set("text", "Images returned by the tool calls above:"));
+    appendImageParts(parts, pending);
+    out.push(Json::object().set("role", "user").set("content", std::move(parts)));
+    pending.clear();
+  };
+  for (const auto& m : messages) {
+    if (m.role != Role::Tool) flush();
+    out.push(messageToWire(m));
+    if (m.role == Role::Tool) pending.insert(pending.end(), m.images.begin(), m.images.end());
+  }
+  flush();
+  return out;
 }
 
 Json OpenAiClient::buildBody(const ChatRequest& request) const {
   Json body = provider_.options.isObject() ? provider_.options : Json::object();
   body.set("model", request.model);
-  Json messages = Json::array();
-  for (const auto& m : request.messages) messages.push(messageToWire(m));
-  body.set("messages", std::move(messages));
+  body.set("messages", messagesToWire(request.messages));
   body.set("stream", true);
   if (provider_.includeUsage) body.set("stream_options", Json::object().set("include_usage", true));
   if (!request.tools.empty()) {

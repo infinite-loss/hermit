@@ -83,6 +83,14 @@ fs::path normalize(const fs::path& path);
 }  // namespace fsutil
 
 std::string randomHex(std::size_t bytes);
+std::string base64Encode(std::string_view data);
+
+// Images the model can be shown: PNG, JPEG, GIF, WebP.
+inline constexpr std::size_t kMaxImageBytes = 20u << 20;
+// MIME type by file extension, "" when not a supported image.
+std::string imageMimeType(const fs::path& path);
+// MIME type by magic bytes, "" when not a supported image.
+std::string imageMimeFromBytes(std::string_view data);
 std::string isoTime(std::time_t t);
 std::int64_t nowMs();
 

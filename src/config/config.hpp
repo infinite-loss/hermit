@@ -8,6 +8,7 @@
 
 #include "core/json.hpp"
 #include "core/util.hpp"
+#include "sandbox/sandbox.hpp"
 
 namespace hermit {
 
@@ -15,6 +16,7 @@ struct ModelConfig {
   std::string id;
   std::string name;
   std::int64_t contextWindow = 0;
+  bool vision = false;  // accepts image input
   Json permission;  // per-model permission overrides
 };
 
@@ -39,7 +41,18 @@ struct AgentConfig {
   std::string description;
   std::string prompt;  // appended to the system prompt
   std::string model;   // optional "provider/model" override
+  std::string mode;    // "" (normal agent loop) or "orchestrate"
   Json permission;
+};
+
+// The plan -> implement -> verify -> review pipeline of "orchestrate" agents.
+struct OrchestrateConfig {
+  std::string verify;           // build/test command; empty: the planner proposes one
+  bool review = true;           // run the reviewer after each step
+  int maxAttempts = 2;          // fresh attempts per step (rollback in between)
+  int maxRevisions = 2;         // review/verify feedback rounds per attempt
+  int verifyTimeoutSeconds = 900;
+  int maxPlanSteps = 6;
 };
 
 struct McpServerConfig {
@@ -65,6 +78,8 @@ struct Config {
   std::vector<ProviderConfig> providers;
   std::vector<AgentConfig> agents;
   std::vector<McpServerConfig> mcp;
+  SandboxConfig sandbox;
+  OrchestrateConfig orchestrate;
   std::vector<std::string> warnings;
 
   const ProviderConfig* findProvider(std::string_view id) const;

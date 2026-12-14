@@ -3,6 +3,8 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <optional>
+
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
@@ -21,6 +23,8 @@ Usage:
   hermit run [options] <prompt>    run one prompt without the UI, print the answer
   hermit models                    list models of the configured endpoints
   hermit mcp                       connect the configured MCP servers and list their tools
+  hermit sandbox build             build the default sandbox image (hermit-sandbox:latest)
+  hermit sandbox shell             open an interactive shell in a sandbox like the agent's
 
 Options:
   -m, --model <provider/model>     model to use
@@ -29,6 +33,8 @@ Options:
   -s, --session <id>               continue a specific session
   -C, --cwd <dir>                  project directory (default: current directory)
       --yes                        (run) approve permission requests that would ask
+      --sandbox / --no-sandbox     run commands in a container (overrides config "sandbox")
+      --network / --no-network     give the sandbox network access (default: none)
   -v, --version                    print the version
   -h, --help                       show this help
 
@@ -184,6 +190,50 @@ int listMcp(Engine& engine) {
   return rc;
 }
 
+void printSandboxLine(const Engine& engine) {
+  if (!engine.config().sandbox.enabled) return;
+  const SandboxConfig& sb = engine.config().sandbox;
+  std::fprintf(stderr, "hermit: sandbox: %s (%s), network %s\n", sb.image.c_str(), sb.runtime.c_str(), sb.network ? "on" : "off");
+}
+
+int sandboxCommand(Engine& engine, const std::vector<std::string>& args) {
+  const std::string sub = args.empty() ? "" : args.front();
+  SandboxConfig sb = engine.config().sandbox;
+  if (sub == "build") {
+    std::fprintf(stderr, "hermit: building %s with %s (this takes a while the first time)\n", sb.image.c_str(), sb.runtime.c_str());
+    try {
+      const int rc = buildSandboxImage(sb);
+      if (rc != 0) std::fprintf(stderr, "hermit: %s build failed (exit %d)\n", sb.runtime.c_str(), rc);
+      return rc == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "hermit: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (sub == "shell") {
+    ContainerSandbox box(sb, engine.root());
+    std::vector<std::string> argv = box.startArgv(::getuid(), ::getgid());
+    // Same container settings, but interactive and removed on exit.
+    std::replace(argv.begin(), argv.end(), std::string("--detach"), std::string("--interactive"));
+    argv.insert(argv.begin() + 2, "--tty");
+    argv.resize(argv.size() - 2);  // drop "sleep infinity"
+    argv.push_back("/bin/bash");
+    printSandboxLine(engine);
+    std::vector<char*> cargv;
+    for (auto& a : argv) cargv.push_back(a.data());
+    cargv.push_back(nullptr);
+    ::execvp(cargv[0], cargv.data());
+    std::perror(("hermit: " + sb.runtime).c_str());
+    return 127;
+  }
+  if (sub == "dockerfile") {
+    std::fputs(defaultSandboxDockerfile(), stdout);
+    return 0;
+  }
+  std::fprintf(stderr, "hermit: usage: hermit sandbox build | shell | dockerfile\n");
+  return 2;
+}
+
 int listModels(Engine& engine) {
   if (engine.config().providers.empty()) {
     std::fprintf(stderr, "hermit: no providers configured (%s)\n", engine.paths().globalConfig().c_str());
@@ -211,6 +261,7 @@ int main(int argc, char** argv) {
   tui::AppOptions options;
   std::string mode = "tui", cwd;
   bool approve = false;
+  std::optional<bool> sandbox, network;
   std::vector<std::string> positional;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -239,12 +290,16 @@ int main(int argc, char** argv) {
       cwd = value("--cwd");
     } else if (arg == "--yes") {
       approve = true;
+    } else if (arg == "--sandbox" || arg == "--no-sandbox") {
+      sandbox = arg == "--sandbox";
+    } else if (arg == "--network" || arg == "--no-network") {
+      network = arg == "--network";
     } else if (arg == "--") {
       for (++i; i < argc; ++i) positional.emplace_back(argv[i]);
     } else if (arg.size() > 1 && arg[0] == '-') {
       std::fprintf(stderr, "hermit: unknown option %s (see --help)\n", arg.c_str());
       return 2;
-    } else if (positional.empty() && mode == "tui" && (arg == "run" || arg == "models" || arg == "mcp")) {
+    } else if (positional.empty() && mode == "tui" && (arg == "run" || arg == "models" || arg == "mcp" || arg == "sandbox")) {
       mode = arg;
     } else {
       positional.push_back(arg);
@@ -261,7 +316,9 @@ int main(int argc, char** argv) {
     root = fsutil::normalize(root);
     const Paths paths = Paths::detect();
     Engine engine(ConfigLoader::load(paths, root), paths, root);
+    if (sandbox || network) engine.setSandboxOverrides(sandbox, network);
 
+    if (mode == "sandbox") return sandboxCommand(engine, positional);
     if (mode == "models") return listModels(engine);
     if (mode == "mcp") return listMcp(engine);
     for (const auto& p : positional) options.initialPrompt += (options.initialPrompt.empty() ? "" : " ") + p;
@@ -275,6 +332,7 @@ int main(int argc, char** argv) {
         return 2;
       }
       for (const auto& w : engine.config().warnings) std::fprintf(stderr, "hermit: warning: %s\n", w.c_str());
+      printSandboxLine(engine);
       return runHeadless(engine, options, approve);
     }
     if (!tui::Terminal::interactive()) {

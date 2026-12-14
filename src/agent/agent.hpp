@@ -31,6 +31,11 @@ struct AgentRunOptions {
   std::string systemPrompt;
   fs::path root;
   int maxSteps = 100;
+  CommandRunner* runner = nullptr;                 // where bash runs; nullptr: host
+  bool vision = false;                             // the model accepts images
+  // Checked after each round of tool calls; true ends the run as Completed
+  // (e.g. once a sub-agent has submitted its result).
+  std::function<bool()> shouldStop;
   std::function<void(const Session&)> checkpoint;  // persist after each step
 };
 

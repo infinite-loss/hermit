@@ -64,6 +64,10 @@ Json ConfigLoader::defaults() {
         "description": "Read-only agent for analysis and planning",
         "permission": { "edit": "deny", "bash": "ask" },
         "prompt": "You are in PLAN mode. You must not modify files or change system state. Inspect, analyse and answer with a concrete plan; the user will switch to the build agent to apply it."
+      },
+      "orchestrate": {
+        "description": "Plans the work, gives each step to a fresh implementer, verifies and reviews it (git repositories)",
+        "mode": "orchestrate"
       }
     }
   })JSON";
@@ -135,6 +139,7 @@ Config ConfigLoader::fromJson(const Json& json) {
       mc.id = modelId;
       mc.name = m["name"].stringOr(modelId);
       mc.contextWindow = m["contextWindow"].asInt(0);
+      mc.vision = m["vision"].asBool(false);
       mc.permission = m["permission"];
       Ruleset::fromJson(mc.permission);
       pc.models.push_back(std::move(mc));
@@ -178,6 +183,25 @@ Config ConfigLoader::fromJson(const Json& json) {
     cfg.mcp.push_back(std::move(mc));
   }
 
+  if (const Json& sb = json["sandbox"]; !sb.isNull()) {
+    if (sb.isBool()) {
+      cfg.sandbox.enabled = sb.asBool();
+    } else if (sb.isObject()) {
+      cfg.sandbox.enabled = sb["enabled"].asBool(true);
+      cfg.sandbox.runtime = sb["runtime"].stringOr("docker");
+      cfg.sandbox.image = sb["image"].stringOr(cfg.sandbox.image);
+      cfg.sandbox.network = sb["network"].asBool(false);
+      for (const auto& [name, value] : sb["env"].members())
+        if (value.isString()) cfg.sandbox.env.emplace_back(name, resolveSecret(value.asString()));
+      for (const auto& arg : sb["extraArgs"].items())
+        if (arg.isString()) cfg.sandbox.extraArgs.push_back(arg.asString());
+      if (cfg.sandbox.runtime.empty() || cfg.sandbox.image.empty())
+        throw std::runtime_error("sandbox: runtime and image must not be empty");
+    } else {
+      throw std::runtime_error("sandbox must be true, false or an object");
+    }
+  }
+
   for (const auto& [name, a] : json["agent"].members()) {
     if (!a.isObject()) throw std::runtime_error("agent '" + name + "' must be an object");
     if (a["disable"].asBool(false)) continue;
@@ -186,11 +210,28 @@ Config ConfigLoader::fromJson(const Json& json) {
     ac.description = a["description"].asString();
     ac.prompt = a["prompt"].asString();
     ac.model = a["model"].asString();
+    ac.mode = a["mode"].asString();
+    if (!ac.mode.empty() && ac.mode != "orchestrate")
+      throw std::runtime_error("agent '" + name + "': mode must be \"orchestrate\" or absent");
     ac.permission = a["permission"];
     Ruleset::fromJson(ac.permission);
     cfg.agents.push_back(std::move(ac));
   }
-  if (cfg.agents.empty()) cfg.agents.push_back(AgentConfig{"build", "Default agent", "", "", Json()});
+  if (cfg.agents.empty()) cfg.agents.push_back(AgentConfig{"build", "Default agent", "", "", "", Json()});
+
+  if (const Json& o = json["orchestrate"]; o.isObject()) {
+    auto clampInt = [&](const char* key, int fallback, int lo, int hi) {
+      return static_cast<int>(std::clamp<std::int64_t>(o[key].asInt(fallback), lo, hi));
+    };
+    cfg.orchestrate.verify = o["verify"].asString();
+    cfg.orchestrate.review = o["review"].asBool(true);
+    cfg.orchestrate.maxAttempts = clampInt("maxAttempts", 2, 1, 10);
+    cfg.orchestrate.maxRevisions = clampInt("maxRevisions", 2, 0, 10);
+    cfg.orchestrate.verifyTimeoutSeconds = clampInt("verifyTimeoutSeconds", 900, 10, 86400);
+    cfg.orchestrate.maxPlanSteps = clampInt("maxPlanSteps", 6, 1, 20);
+  } else if (!o.isNull()) {
+    throw std::runtime_error("orchestrate must be an object");
+  }
   return cfg;
 }
 
@@ -208,10 +249,30 @@ Config ConfigLoader::load(const Paths& paths, const fs::path& projectDir) {
   Json project = readFile(projectDir / "hermit.json");
   const bool strippedProviders = project.erase("provider");
   const bool strippedMcp = project.erase("mcp");
+  // A project may ask for the sandbox and pick its image, but must not be able
+  // to switch it off, give it the network or add runtime arguments (mounts).
+  bool strippedSandbox = false;
+  if (project.isObject() && !project["sandbox"].isNull()) {
+    const Json sb = project["sandbox"];
+    const bool enable = sb.isBool() ? sb.asBool() : (sb.isObject() && sb["enabled"].asBool(true));
+    Json kept = Json::object();
+    if (enable) kept.set("enabled", true);
+    if (sb.isObject() && sb["image"].isString()) kept.set("image", sb["image"].asString());
+    for (const auto& [key, value] : sb.members()) {  // empty unless an object
+      (void)value;
+      if (key != "enabled" && key != "image") strippedSandbox = true;
+    }
+    if (!enable) strippedSandbox = true;
+    project.erase("sandbox");
+    if (!kept.members().empty()) project.set("sandbox", kept);
+  }
   merged = merge(merged, project);
   Config cfg = fromJson(merged);
   if (strippedProviders)
     cfg.warnings.push_back("Ignored \"provider\" in project hermit.json; define endpoints in " + paths.globalConfig().string());
+  if (strippedSandbox)
+    cfg.warnings.push_back("Project hermit.json may only enable the sandbox and choose its image; other sandbox settings belong in " +
+                           paths.globalConfig().string());
   if (strippedMcp)
     cfg.warnings.push_back("Ignored \"mcp\" in project hermit.json; define MCP servers in " + paths.globalConfig().string());
   return cfg;

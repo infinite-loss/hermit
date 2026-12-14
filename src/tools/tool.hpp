@@ -11,6 +11,7 @@
 #include "core/util.hpp"
 #include "llm/types.hpp"
 #include "permission/permission.hpp"
+#include "sandbox/sandbox.hpp"
 
 namespace hermit {
 
@@ -34,6 +35,8 @@ struct ToolContext {
   fs::path root;  // project directory; relative paths resolve against it
   PermissionService* permissions = nullptr;
   TodoList* todos = nullptr;
+  CommandRunner* runner = nullptr;  // where bash runs; nullptr: on the host
+  bool vision = false;               // the model accepts images
   CancelToken cancel;
 };
 
@@ -42,6 +45,7 @@ struct ToolResult {
   bool isError = false;
   std::string title;  // short summary for the UI
   std::string diff;   // unified diff for file modifications (UI only)
+  std::vector<ImagePart> images;  // sent to the model after the text (vision models only)
 };
 
 class ToolError : public std::runtime_error {
@@ -93,6 +97,21 @@ class ToolRegistry {
  private:
   mutable std::mutex mutex_;
   std::vector<std::unique_ptr<Tool>> tools_;
+};
+
+// Exposes a tool owned by another registry (for role-specific tool sets).
+class ForwardingTool : public Tool {
+ public:
+  explicit ForwardingTool(Tool& target) : target_(target) {}
+  std::string name() const override { return target_.name(); }
+  std::string description() const override { return target_.description(); }
+  Json parameters() const override { return target_.parameters(); }
+  std::string permission() const override { return target_.permission(); }
+  std::string summarize(const Json& args, const ToolContext& ctx) const override { return target_.summarize(args, ctx); }
+  ToolResult execute(const Json& args, ToolContext& ctx) override { return target_.execute(args, ctx); }
+
+ private:
+  Tool& target_;
 };
 
 // Factories for the built-in tools.

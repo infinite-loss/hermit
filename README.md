@@ -8,16 +8,19 @@ A private coding agent for the terminal, in the spirit of opencode, written in C
 - opencode-style TUI: streaming markdown, tool calls with diffs, agents (build / plan), command palette,
   model / session / theme pickers, `@file` mentions, inline permission prompts.
 - Rule-based permissions (`allow` / `ask` / `deny`) globally, per agent and **per model**. Permissive by default.
+- Optional **sandbox**: model-run commands execute in a container with only the project mounted and no network.
+- **orchestrate** agent: plan → implement → verify → review per step, enforced by hermit rather than the model,
+  for getting reliable results out of smaller local models.
 - One third-party dependency: system OpenSSL (for `https://`). JSON, HTTP, SSE and the TUI are implemented here.
 
 ## Build
 
-Requires Linux, a C++20 compiler (GCC 11+ / Clang 14+), CMake 3.16+ and OpenSSL headers (`libssl-dev`).
+Requires Linux (on Windows, use WSL2), a C++20 compiler (GCC 11+ / Clang 14+), CMake 3.16+ and OpenSSL headers (`libssl-dev`).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure     # 131 unit tests
+ctest --test-dir build --output-on-failure     # unit tests (HERMIT_TEST_DOCKER=1 adds container tests)
 ./build/hermit
 ```
 
@@ -39,6 +42,8 @@ hermit run "explain main.cpp" # one prompt, no UI; answer on stdout, tool log on
 hermit run --yes "..."        # ...and approve anything that would ask
 hermit models                 # list models of all endpoints
 hermit mcp                    # connect the MCP servers and list their tools
+hermit sandbox build          # build the default sandbox image
+hermit run --sandbox --agent orchestrate "add X with tests"
 ```
 
 ## Configuration
@@ -70,6 +75,7 @@ programs, or make hermit contact other servers.
         "qwen2.5-coder:14b": {
           "name": "Qwen Coder 14b",
           "contextWindow": 32768,               // enables the context % in the header
+          "vision": true,                       // the model accepts images (default false)
           "permission": { "bash": "ask" }       // this model must ask before running commands
         }
       }
@@ -174,6 +180,114 @@ tools, and `/reload` reconnects. A tool `search` of server `docs` is offered to 
 `python3 scripts/mock_mcp_server.py --stdio` (or `--port 8090`, `--era legacy|modern`) is a tiny server for
 trying this out.
 
+### Sandbox
+
+```jsonc
+"sandbox": {
+  "enabled": true,                     // or just  "sandbox": true
+  "runtime": "docker",                 // or "podman"
+  "image": "hermit-sandbox:latest",    // default; built by `hermit sandbox build`
+  "network": false,                    // default: --network none
+  "env": { "PYTHONDONTWRITEBYTECODE": "1" },
+  "extraArgs": ["--memory", "16g"]     // appended to `docker run`
+}
+```
+
+hermit keeps running on the host (so it can always reach the model endpoint); only the commands the model runs
+move into the container. On the first `bash` call hermit starts one long-lived container for the process and
+`docker exec`s each command in it:
+
+- the project directory is mounted at the **same absolute path**, read-write; nothing else of the host is visible;
+- it runs as **your uid/gid** (files it creates are yours), with `--cap-drop ALL`, `no-new-privileges`,
+  `--pids-limit 4096` and, unless `network` is true, `--network none`;
+- timeouts and interrupts kill the command's processes **inside** the container (including background children);
+- the container is removed when hermit exits (`docker rm -f $(docker ps -q --filter label=org.hermit.sandbox=1)`
+  cleans up after a crash);
+- the model is told in its system prompt that commands run in a container without network, so it does not
+  waste steps on downloads;
+- the file tools (read / write / edit / ...) run in hermit and are limited to the project: in sandbox mode
+  `external_directory` defaults to `deny` (your `permission` config can still override it).
+
+`--sandbox` / `--no-sandbox` and `--network` / `--no-network` override the config for one invocation; the TUI
+header shows `⬡ sandbox` while it is active. A project `hermit.json` may turn the sandbox **on** and choose its
+image, but cannot turn it off, enable the network or add runtime arguments.
+
+**The default image** (`sandbox/Dockerfile`, embedded in the binary; `hermit sandbox dockerfile` prints it) is
+Debian trixie with gcc/g++, make, cmake, ninja, git, gdb, valgrind and curl; C++ libraries from vcpkg in classic
+mode (eigen3, spdlog, cxxopts, libuv, curl, openssl, cpp-httplib, yaml-cpp, nlohmann-json; use
+`-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE`); and numpy, scipy and pillow in a venv at `/opt/venv`, first on
+`PATH`. Build it once with `hermit sandbox build` (network is used for the build only). `hermit sandbox shell`
+opens an interactive shell in a container configured exactly like the agent's.
+
+### The orchestrate agent
+
+Small models do noticeably better with narrow jobs, short contexts and an external check of their work, but
+asking them to delegate or self-review is unreliable. The `orchestrate` agent (`tab` to select it, or
+`--agent orchestrate`) moves that structure into hermit:
+
+1. **Plan** — a planner with read-only tools explores the repository and calls `submit_plan` with 1–6 steps
+   (goal, files, acceptance criteria) and a build/test command. hermit validates the plan and sends errors back.
+   Questions that need no change get an `answer` instead of steps.
+2. **Implement** — each step goes to a fresh implementer that sees only the request, the plan outline (with
+   summaries of finished steps) and its own step.
+3. **Verify** — hermit runs the verification command itself (through the `bash` permission rules and the
+   sandbox). A baseline run before any change decides whether it is a hard gate: if the project already fails,
+   the result is information for the reviewer, not a reason to reject.
+4. **Review** — a fresh reviewer with read-only tools gets the step's diff, the acceptance criteria and the
+   verification result and calls `submit_review`. It may only reject for a *blocking* defect with concrete
+   evidence (location + failing input/scenario); style, extra tests and hypotheticals are *nits*, which are
+   reported but never cause a retry. An inconsistent verdict (reject without evidence) is sent back to it. A
+   reviewer that never decides does not block the step.
+5. **Revise / roll back** — failures go back to the same implementer with the evidence (`maxRevisions`); after
+   that hermit restores the step's snapshot and starts a fresh implementer, told what went wrong
+   (`maxAttempts`). A step that still fails is rolled back, its last attempt saved as a patch under
+   `.git/hermit/`, and the run stops with the finished steps kept.
+
+Snapshots are git tree objects written through a private index file: nothing is committed and your index,
+branch and stash are untouched. Ignored files (and `__pycache__`/`*.pyc`) are not part of snapshots and are never
+touched by a rollback. The agent therefore needs a git repository.
+
+```jsonc
+"orchestrate": {
+  "verify": "cmake --build build && ctest --test-dir build",   // default: the planner proposes one
+  "review": true,
+  "maxAttempts": 2,
+  "maxRevisions": 2,
+  "verifyTimeoutSeconds": 900,
+  "maxPlanSteps": 6
+}
+```
+
+### Measuring it: the eval
+
+`scripts/eval/` holds coding tasks (Python and C++: bug fixes, new features, multi-file API changes, CMake
+wiring), each a starting repository, a prompt, **hidden** checks the agent never sees and a reference solution.
+
+```sh
+python3 scripts/eval/run_eval.py --validate          # every check fails before and passes with the solution
+python3 scripts/eval/run_eval.py --modes build,orchestrate,orchestrate-noreview --reps 3 --jobs 8
+```
+
+Every run gets a fresh git repository, isolated config and data directories, and runs with the sandbox on;
+the hidden checks run offline in the sandbox image too. Results go to `results.jsonl` with the orchestrator's
+per-step outcomes (approved / rejected / verify_failed / ...), and a pass-rate table is printed at the end. Add a
+task by creating `scripts/eval/tasks/<id>/{task.json,repo/,hidden/,solution/}`.
+
+### Images
+
+Mark a model with `"vision": true` (under `provider.<id>.models.<model>`) and hermit sends it images:
+
+- `@screenshot.png` in a prompt attaches the image (PNG, JPEG, GIF, WebP; up to 20 MB), in the TUI and with
+  `hermit run`;
+- the `read` tool returns image files as images, so the model can look at screenshots, plots and diagrams in
+  the project on its own;
+- images returned by MCP tools are passed on.
+
+Images are sent as `image_url` data URLs. Because the OpenAI API only allows text in tool results, images from
+tools are sent in a user message right after the tool results. Models without `"vision": true` never receive
+images: mentions of image files are skipped and `read` explains that the model is not configured for them.
+Images stay in the session history and are re-sent with every request, like any other message.
+
 ### Rules for the model
 
 `AGENTS.md` in the project root and `~/.config/hermit/AGENTS.md` are appended to the system prompt, as are the
@@ -223,6 +337,8 @@ src/tools        Tool (Command) + ToolRegistry; read, write, edit, bash, glob, g
 src/mcp          McpTransport (Strategy: stdio subprocess / Streamable HTTP), McpClient (dual-era protocol),
                  McpManager + McpTool (Adapter into the ToolRegistry)
 src/session      Session, SessionStore (Repository)
+src/sandbox      CommandRunner (Strategy): HostRunner, ContainerSandbox (docker/podman exec into one container)
+src/orchestrate  GitSnapshots (invisible tree checkpoints), Orchestrator (plan / implement / verify / review)
 src/agent        Agent loop, AgentListener (Observer)
 src/app          Engine (Facade used by both the TUI and `hermit run`)
 src/tui          Terminal (RAII), InputDecoder, Screen (double buffer, diffed output), PromptEditor,
@@ -236,7 +352,7 @@ tests replace sockets and the model with scripted fakes.
 
 ## Not included (compared to opencode)
 
-LSP, web fetch / search, sub-agents, undo/redo snapshots, session sharing, plugins, custom slash
-commands, image attachments, syntax highlighting inside code blocks, and providers that are not
+LSP, web fetch / search, model-initiated sub-agents (the orchestrate agent's roles are fixed), undo/redo snapshots, session sharing, plugins, custom slash
+commands, pasting images from the clipboard, syntax highlighting inside code blocks, and providers that are not
 OpenAI-compatible. Inline `<think>` tags are shown as text; `reasoning_content` / `reasoning` deltas are shown
 as thinking.

@@ -6,21 +6,7 @@ namespace hermit {
 
 namespace mcp {
 
-std::string base64(std::string_view data) {
-  static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve((data.size() + 2) / 3 * 4);
-  for (std::size_t i = 0; i < data.size(); i += 3) {
-    const unsigned b0 = static_cast<unsigned char>(data[i]);
-    const unsigned b1 = i + 1 < data.size() ? static_cast<unsigned char>(data[i + 1]) : 0;
-    const unsigned b2 = i + 2 < data.size() ? static_cast<unsigned char>(data[i + 2]) : 0;
-    out.push_back(table[b0 >> 2]);
-    out.push_back(table[((b0 & 3) << 4) | (b1 >> 4)]);
-    out.push_back(i + 1 < data.size() ? table[((b1 & 15) << 2) | (b2 >> 6)] : '=');
-    out.push_back(i + 2 < data.size() ? table[b2 & 63] : '=');
-  }
-  return out;
-}
+std::string base64(std::string_view data) { return base64Encode(data); }
 
 std::string encodeHeaderValue(std::string_view value) {
   bool plain = !value.empty();
@@ -263,6 +249,12 @@ McpCallResult McpClient::callTool(const std::string& name, const Json& arguments
   McpCallResult out;
   out.isError = result["isError"].asBool(false);
   out.text = renderContent(result);
+  for (const auto& item : result["content"].items()) {
+    const std::string mime = item["mimeType"].asString();
+    if (item["type"].asString() == "image" && item["data"].isString() &&
+        (mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"))
+      out.images.push_back({mime, item["data"].asString(), name + " result"});
+  }
   return out;
 }
 
@@ -278,7 +270,8 @@ std::string McpClient::renderContent(const Json& result) {
     if (type == "text") {
       add(item["text"].asString());
     } else if (type == "image" || type == "audio") {
-      add("[" + type + " " + item["mimeType"].stringOr("data") + ", " + std::to_string(item["data"].asString().size() * 3 / 4) + " bytes, not shown]");
+      add("[" + type + " " + item["mimeType"].stringOr("data") + ", " + std::to_string(item["data"].asString().size() * 3 / 4) + " bytes" +
+          (type == "image" ? "; attached for models that accept images]" : ", not shown]"));
     } else if (type == "resource") {
       const Json& res = item["resource"];
       if (res["text"].isString()) add("[resource " + res["uri"].asString() + "]\n" + res["text"].asString());

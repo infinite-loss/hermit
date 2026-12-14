@@ -8,6 +8,7 @@
 #include <ctime>
 
 #include "llm/openai_client.hpp"
+#include "orchestrate/orchestrator.hpp"
 
 namespace hermit {
 
@@ -56,11 +57,40 @@ Engine::Engine(Config config, Paths paths, fs::path root)
   clientFactory_ = [transports](const ProviderConfig& provider) {
     return std::make_unique<OpenAiClient>(provider, transports);
   };
+  applySandboxConfig();
 }
 
 void Engine::reloadConfig() {
   config_ = ConfigLoader::load(paths_, root_);
+  applySandboxConfig();
   if (mcpStarted_) mcp_.start(config_.mcp);
+}
+
+void Engine::setSandboxOverrides(std::optional<bool> enabled, std::optional<bool> network) {
+  sandboxEnabled_ = enabled;
+  sandboxNetwork_ = network;
+  applySandboxConfig();
+}
+
+void Engine::applySandboxConfig() {
+  if (sandboxEnabled_) config_.sandbox.enabled = *sandboxEnabled_;
+  if (sandboxNetwork_) config_.sandbox.network = *sandboxNetwork_;
+  const SandboxConfig& want = config_.sandbox;
+  if (!want.enabled) {
+    sandbox_.reset();  // removes the container
+    return;
+  }
+  if (sandbox_) {
+    const SandboxConfig& have = sandbox_->config();
+    if (have.runtime == want.runtime && have.image == want.image && have.network == want.network && have.env == want.env &&
+        have.extraArgs == want.extraArgs)
+      return;
+  }
+  sandbox_ = std::make_unique<ContainerSandbox>(want, root_);
+}
+
+void Engine::warmSandbox() {
+  if (sandbox_) sandbox_->ensureStarted();
 }
 
 void Engine::startMcp() {
@@ -70,6 +100,9 @@ void Engine::startMcp() {
 
 Ruleset Engine::rulesFor(const std::string& agentName, const ModelRef& model) const {
   Ruleset rules = Ruleset::defaults();
+  // Only the project is mounted in the sandbox; keep the file tools (which run
+  // on the host) inside it too unless the configuration says otherwise.
+  if (sandbox_) rules.add(Rule{"external_directory", "*", Action::Deny});
   rules.append(Ruleset::fromJson(config_.permission));
   if (const AgentConfig* agent = config_.findAgent(agentName)) rules.append(Ruleset::fromJson(agent->permission));
   if (const ProviderConfig* provider = config_.findProvider(model.provider))
@@ -90,6 +123,15 @@ std::string Engine::systemPrompt(const std::string& agentName) const {
   prompt += "\n\n<environment>\nWorking directory (project root): " + root_.string() + "\nIs a git repository: " +
             (fs::exists(root_ / ".git", ec) ? "yes" : "no") + "\nPlatform: " + un.sysname + " " + un.machine +
             "\nToday's date: " + date + "\n</environment>";
+  if (sandbox_) {
+    prompt += std::string("\n\n<sandbox>\nShell commands run inside a Linux container (image ") + sandbox_->config().image +
+              ") that has only the project directory mounted, at the same path. " +
+              (sandbox_->config().network
+                   ? "The container has network access."
+                   : "The container has NO network access: package installs and downloads will fail, so use what is "
+                     "already installed and do not retry network operations.") +
+              "\nFiles outside the project directory are not available.\n</sandbox>";
+  }
 
   constexpr std::size_t kMaxRules = 64 * 1024;
   std::vector<fs::path> ruleFiles = {paths_.configDir / "AGENTS.md", root_ / "AGENTS.md"};
@@ -106,7 +148,13 @@ std::string Engine::systemPrompt(const std::string& agentName) const {
   return prompt;
 }
 
-std::string Engine::expandMentions(const std::string& text) const {
+bool Engine::supportsImages(const ModelRef& model) const {
+  const ProviderConfig* provider = config_.findProvider(model.provider);
+  const ModelConfig* mc = provider ? provider->findModel(model.model) : nullptr;
+  return mc && mc->vision;
+}
+
+std::string Engine::expandMentions(const std::string& text, std::vector<ImagePart>* images) const {
   constexpr std::size_t kMaxFile = 64 * 1024;
   std::string attachments;
   std::vector<std::string> seen;
@@ -127,6 +175,17 @@ std::string Engine::expandMentions(const std::string& text) const {
     if (!fsutil::isWithin(root_, path)) continue;
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) continue;
+    if (const std::string mime = imageMimeType(path); !mime.empty()) {
+      if (!images) continue;
+      std::error_code sec;
+      if (fs::file_size(path, sec) > kMaxImageBytes || sec) continue;
+      const std::string bytes = readIfExists(path, kMaxImageBytes);
+      if (imageMimeFromBytes(bytes) != mime) continue;
+      seen.push_back(ref);
+      images->push_back({mime, base64Encode(bytes), ref});
+      i = end;
+      continue;
+    }
     std::string data = readIfExists(path, kMaxFile + 1);
     if (fsutil::looksBinary(data)) continue;
     seen.push_back(ref);
@@ -149,8 +208,9 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
                          AgentListener& listener, const CancelToken& cancel) {
   Message user;
   user.role = Role::User;
-  user.content = expandMentions(userText);
-  if (user.content != userText) user.meta = Json::object().set("display", userText);
+  const bool vision = supportsImages(model);
+  user.content = expandMentions(userText, vision ? &user.images : nullptr);
+  if (user.content != userText || !user.images.empty()) user.meta = Json::object().set("display", userText);
   session.messages.push_back(std::move(user));
   if (session.title.empty()) {
     std::string firstLine = str::trim(userText.substr(0, userText.find('\n')));
@@ -163,6 +223,8 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
   options.model = model.model;
   options.root = root_;
   options.maxSteps = config_.maxSteps;
+  options.runner = sandbox_.get();
+  options.vision = vision;
   options.checkpoint = [this](const Session& s) {
     try {
       sessions_.save(s);
@@ -177,8 +239,23 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
     options.systemPrompt = systemPrompt(agentName);
     permissions_.setRules(rulesFor(agentName, model));
     auto client = clientFor(model);
-    Agent agent(*client, tools_, permissions_, todos_);
-    outcome = agent.run(session, options, listener, cancel);
+    const AgentConfig* agentConfig = config_.findAgent(agentName);
+    if (agentConfig && agentConfig->mode == "orchestrate") {
+      OrchestratorOptions o;
+      o.model = options.model;
+      o.systemPrompt = options.systemPrompt;
+      o.root = root_;
+      o.maxSteps = options.maxSteps;
+      o.runner = options.runner;
+      o.vision = options.vision;
+      o.config = config_.orchestrate;
+      o.checkpoint = options.checkpoint;
+      Orchestrator orchestrator(*client, tools_, permissions_, todos_);
+      outcome = orchestrator.run(session, o, listener, cancel);
+    } else {
+      Agent agent(*client, tools_, permissions_, todos_);
+      outcome = agent.run(session, options, listener, cancel);
+    }
   } catch (const std::exception& e) {
     outcome.status = AgentOutcome::Status::Failed;
     outcome.error = e.what();

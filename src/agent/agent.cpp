@@ -17,6 +17,8 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
   ctx.root = options.root;
   ctx.permissions = &permissions_;
   ctx.todos = &todos_;
+  ctx.runner = options.runner;
+  ctx.vision = options.vision;
   ctx.cancel = cancel;
 
   Tool* tool = tools_.find(call.name);
@@ -139,10 +141,12 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
         ToolResult tr = executeCall(call, options, listener, cancel, repeats);
         toolMessage.content = tr.output;
         toolMessage.meta = toolMeta(call, tr);
+        if (options.vision) toolMessage.images = std::move(tr.images);
       }
       session.messages.push_back(std::move(toolMessage));
     }
     checkpoint();
+    if (options.shouldStop && options.shouldStop()) return outcome;
   }
   if (cancel.cancelled()) {
     outcome.status = AgentOutcome::Status::Cancelled;

@@ -22,6 +22,14 @@ struct ToolCall {
   std::string arguments;  // raw JSON text as produced by the model
 };
 
+// An image sent to the model (data is base64, mimeType e.g. "image/png").
+struct ImagePart {
+  std::string mimeType;
+  std::string data;
+  std::string label;  // e.g. the file it came from; shown to the model as text
+  bool operator==(const ImagePart&) const = default;
+};
+
 struct Message {
   Role role = Role::User;
   std::string content;
@@ -29,6 +37,7 @@ struct Message {
   std::vector<ToolCall> toolCalls;  // assistant only
   std::string toolCallId;           // tool only
   Json meta;                        // local display data, never sent to the endpoint
+  std::vector<ImagePart> images{};  // user and tool messages
 
   Json toJson() const;  // persistence format
   static Message fromJson(const Json& j);

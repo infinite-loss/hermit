@@ -20,7 +20,8 @@ class ReadTool : public Tool {
  public:
   std::string name() const override { return "read"; }
   std::string description() const override {
-    return "Read a text file. Returns numbered lines. Use offset (1-based line) and limit to page through large files.";
+    return "Read a file. Text files are returned as numbered lines; use offset (1-based line) and limit to page through "
+           "large files. PNG, JPEG, GIF and WebP images are shown to you as images when the model supports it.";
   }
   Json parameters() const override {
     return schema::object({{"filePath", schema::prop("string", "Path of the file, absolute or relative to the project root")},
@@ -39,6 +40,21 @@ class ReadTool : public Tool {
     if (fs::is_directory(path, ec)) throw ToolError(shown + " is a directory; use the list tool");
     if (!fs::is_regular_file(path, ec)) throw ToolError(shown + " is not a regular file");
     const auto size = fs::file_size(path, ec);
+    if (const std::string mime = imageMimeType(path); !mime.empty()) {
+      if (!ctx.vision)
+        throw ToolError(shown + " is an image, and the current model is not configured to accept images "
+                                "(set \"vision\": true for it in hermit.json)");
+      if (!ec && size > kMaxImageBytes) throw ToolError(shown + " is too large to show (" + std::to_string(size >> 20) + " MB)");
+      const std::string bytes = fsutil::readFile(path, kMaxImageBytes);
+      const std::string actual = imageMimeFromBytes(bytes);
+      if (actual.empty()) throw ToolError(shown + " is not a valid PNG, JPEG, GIF or WebP image");
+      ToolResult result;
+      result.title = shown + " · image";
+      result.output = "Image " + shown + " (" + actual + ", " + std::to_string((bytes.size() + 1023) / 1024) +
+                      " KB) is attached below.";
+      result.images.push_back({actual, base64Encode(bytes), shown});
+      return result;
+    }
     const std::string data = fsutil::readFile(path, kMaxReadBytes);
     if (fsutil::looksBinary(data)) throw ToolError(shown + " looks like a binary file");
 

@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "agent/agent.hpp"
 #include "config/config.hpp"
@@ -23,6 +24,12 @@ class Engine {
   Engine(Config config, Paths paths, fs::path root);
 
   void setClientFactory(ClientFactory factory) { clientFactory_ = std::move(factory); }
+  // Command line overrides of sandbox.enabled / sandbox.network.
+  void setSandboxOverrides(std::optional<bool> enabled, std::optional<bool> network);
+  // The container commands run in, or nullptr when they run on the host.
+  ContainerSandbox* sandbox() { return sandbox_.get(); }
+  // Starts the sandbox container now instead of at the first command (throws SandboxError).
+  void warmSandbox();
   void reloadConfig();  // re-reads config files; throws on invalid config
 
   const Config& config() const { return config_; }
@@ -39,8 +46,11 @@ class Engine {
   // defaults < config < agent < model
   Ruleset rulesFor(const std::string& agentName, const ModelRef& model) const;
   std::string systemPrompt(const std::string& agentName) const;
-  // Appends the contents of @mentioned files to a prompt.
-  std::string expandMentions(const std::string& text) const;
+  // Appends the contents of @mentioned files to a prompt. Mentioned images
+  // go to `images` when it is given (vision models), and are skipped otherwise.
+  std::string expandMentions(const std::string& text, std::vector<ImagePart>* images = nullptr) const;
+  // Whether the model is configured with "vision": true.
+  bool supportsImages(const ModelRef& model) const;
 
   // Appends the user message and runs the agent loop to completion.
   AgentOutcome run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
@@ -57,6 +67,7 @@ class Engine {
 
  private:
   std::unique_ptr<LlmClient> clientFor(const ModelRef& model) const;
+  void applySandboxConfig();
 
   Config config_;
   Paths paths_;
@@ -67,6 +78,8 @@ class Engine {
   SessionStore sessions_;
   ClientFactory clientFactory_;
   bool mcpStarted_ = false;
+  std::optional<bool> sandboxEnabled_, sandboxNetwork_;
+  std::unique_ptr<ContainerSandbox> sandbox_;
   McpManager mcp_;  // last: stops before the registry it feeds goes away
 };
 

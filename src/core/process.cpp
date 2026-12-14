@@ -35,10 +35,27 @@ class Fd {
 
 ProcessResult runShell(const std::string& command, const fs::path& cwd, int timeoutMs, const CancelToken& cancel,
                        std::size_t maxOutputBytes) {
+  ProcessOptions options;
+  options.cwd = cwd;
+  options.timeoutMs = timeoutMs;
+  options.cancel = cancel;
+  options.maxOutputBytes = maxOutputBytes;
+  return runProcess({"/bin/sh", "-c", command}, options);
+}
+
+ProcessResult runProcess(const std::vector<std::string>& argv, const ProcessOptions& options) {
+  if (argv.empty()) throw std::runtime_error("runProcess: empty argv");
+  const int timeoutMs = options.timeoutMs;
+  const CancelToken& cancel = options.cancel;
+  const std::size_t maxOutputBytes = options.maxOutputBytes;
+  // Build argv before fork: the child may only make async-signal-safe calls.
+  std::vector<char*> cargv;
+  for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+  cargv.push_back(nullptr);
   int pipeFds[2];
   if (::pipe2(pipeFds, O_CLOEXEC) != 0) throw std::runtime_error(std::string("pipe failed: ") + std::strerror(errno));
   Fd readEnd(pipeFds[0]), writeEnd(pipeFds[1]);
-  const std::string cwdStr = cwd.string();
+  const std::string cwdStr = options.cwd.empty() ? std::string(".") : options.cwd.string();
 
   pid_t pid = ::fork();
   if (pid < 0) throw std::runtime_error(std::string("fork failed: ") + std::strerror(errno));
@@ -55,7 +72,9 @@ ProcessResult runShell(const std::string& command, const fs::path& cwd, int time
       (void)!::write(STDERR_FILENO, msg, sizeof msg - 1);
       ::_exit(126);
     }
-    ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+    ::execvp(cargv[0], cargv.data());
+    const char msg[] = "hermit: cannot execute program\n";
+    (void)!::write(STDERR_FILENO, msg, sizeof msg - 1);
     ::_exit(127);
   }
   writeEnd.reset();
@@ -75,6 +94,12 @@ ProcessResult runShell(const std::string& command, const fs::path& cwd, int time
     if (!killed && (cancel.cancelled() || (timeoutMs > 0 && elapsedMs() > timeoutMs))) {
       result.cancelled = cancel.cancelled();
       result.timedOut = !result.cancelled;
+      if (options.onKill) {
+        try {
+          options.onKill();
+        } catch (...) {
+        }
+      }
       ::kill(-pid, SIGTERM);
       killed = true;
       killedAt = elapsedMs();

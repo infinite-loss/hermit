@@ -1,5 +1,6 @@
 #include "core/util.hpp"
 
+#include <cctype>
 #include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -439,6 +440,44 @@ std::string isoTime(std::time_t t) {
 
 std::int64_t nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace hermit
+
+namespace hermit {
+
+std::string base64Encode(std::string_view data) {
+  static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((data.size() + 2) / 3 * 4);
+  for (std::size_t i = 0; i < data.size(); i += 3) {
+    const unsigned b0 = static_cast<unsigned char>(data[i]);
+    const unsigned b1 = i + 1 < data.size() ? static_cast<unsigned char>(data[i + 1]) : 0;
+    const unsigned b2 = i + 2 < data.size() ? static_cast<unsigned char>(data[i + 2]) : 0;
+    out.push_back(table[b0 >> 2]);
+    out.push_back(table[((b0 & 3) << 4) | (b1 >> 4)]);
+    out.push_back(i + 1 < data.size() ? table[((b1 & 15) << 2) | (b2 >> 6)] : '=');
+    out.push_back(i + 2 < data.size() ? table[b2 & 63] : '=');
+  }
+  return out;
+}
+
+std::string imageMimeType(const fs::path& path) {
+  std::string ext = path.extension().string();
+  for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (ext == ".png") return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".gif") return "image/gif";
+  if (ext == ".webp") return "image/webp";
+  return {};
+}
+
+std::string imageMimeFromBytes(std::string_view d) {
+  if (d.size() >= 8 && d.substr(0, 8) == std::string_view("\x89PNG\r\n\x1a\n", 8)) return "image/png";
+  if (d.size() >= 3 && d.substr(0, 3) == std::string_view("\xff\xd8\xff", 3)) return "image/jpeg";
+  if (d.size() >= 6 && (d.substr(0, 6) == "GIF87a" || d.substr(0, 6) == "GIF89a")) return "image/gif";
+  if (d.size() >= 12 && d.substr(0, 4) == "RIFF" && d.substr(8, 4) == "WEBP") return "image/webp";
+  return {};
 }
 
 }  // namespace hermit

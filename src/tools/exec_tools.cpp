@@ -37,6 +37,9 @@ class BashTool : public Tool {
       std::error_code ec;
       if (!fs::is_directory(cwd, ec)) throw ToolError("workdir is not a directory: " + cwd.string());
     }
+    if (ctx.runner && !ctx.runner->canRunIn(cwd))
+      throw ToolError("commands run in a sandbox that only contains the project directory; " + cwd.string() +
+                      " is not available there");
     if (ctx.permissions) {
       if (!fsutil::isWithin(ctx.root, cwd)) {
         PermissionRequest ext;
@@ -59,7 +62,16 @@ class BashTool : public Tool {
       ctx.permissions->authorize(req);
     }
     const int timeoutMs = static_cast<int>(std::clamp<std::int64_t>(args["timeout"].asInt(120000), 1000, 600000));
-    ProcessResult pr = runShell(command, cwd, timeoutMs, ctx.cancel, 1u << 20);
+    ProcessResult pr;
+    if (ctx.runner) {
+      try {
+        pr = ctx.runner->run(command, cwd, timeoutMs, ctx.cancel, 1u << 20);
+      } catch (const SandboxError& e) {
+        throw ToolError(e.what());
+      }
+    } else {
+      pr = runShell(command, cwd, timeoutMs, ctx.cancel, 1u << 20);
+    }
     if (pr.cancelled) throw CancelledError();
 
     std::string output = utf8::sanitize(pr.output);

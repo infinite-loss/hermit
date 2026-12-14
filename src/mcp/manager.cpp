@@ -47,6 +47,7 @@ class McpTool : public Tool {
     out.title = summarize(args, ctx);
     out.isError = result.isError;
     out.output = utf8::sanitize(result.text);
+    if (ctx.vision) out.images = std::move(result.images);
     if (out.output.size() > kMaxResultBytes) {
       const std::size_t omitted = out.output.size() - kMaxResultBytes;
       out.output = utf8::sanitize(out.output.substr(0, kMaxResultBytes)) + "\n… [" + std::to_string(omitted) + " bytes omitted]";

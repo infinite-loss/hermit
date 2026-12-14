@@ -294,7 +294,7 @@ TEST(mcp_client_rejects_interactive_results_and_renders_content) {
     {"type":"resource_link","uri":"https://x.test/doc","name":"Doc"},
     {"type":"mystery"}]})");
   const std::string text = McpClient::renderContent(mixed);
-  CHECK(text.find("first\n[image image/png, 6 bytes, not shown]\n[resource file:///a.txt]\ninside\n[resource link https://x.test/doc (Doc)]") == 0);
+  CHECK(text.find("first\n[image image/png, 6 bytes; attached for models that accept images]\n[resource file:///a.txt]\ninside\n[resource link https://x.test/doc (Doc)]") == 0);
   CHECK_EQ(McpClient::renderContent(Json::parse(R"({"content":[],"structuredContent":{"n":1}})")), std::string("{\n  \"n\": 1\n}"));
   CHECK_EQ(McpClient::renderContent(Json::object()), std::string("(no content)"));
 }

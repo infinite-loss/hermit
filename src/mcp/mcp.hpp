@@ -18,6 +18,7 @@
 
 #include "core/json.hpp"
 #include "core/util.hpp"
+#include "llm/types.hpp"
 #include "net/http.hpp"
 
 namespace hermit {
@@ -86,6 +87,7 @@ struct McpToolInfo {
 struct McpCallResult {
   std::string text;
   bool isError = false;
+  std::vector<ImagePart> images;  // image content items
 };
 
 class McpClient {
