@@ -32,6 +32,9 @@ struct Block {
 struct RenderOptions {
   bool details = false;   // full tool output
   bool thinking = true;   // show reasoning
+  // Fold each run of reasoning and tool calls into one summary line, so the
+  // conversation reads as what the model says to the user.
+  bool collapseActivity = false;
   int spinnerFrame = 0;
 };
 
@@ -53,6 +56,9 @@ class Transcript {
   void render(Screen& screen, const Theme& theme, int x, int y, int w, int h, const RenderOptions& options);
   // Lines for one block at a given width (exposed for tests).
   static std::vector<std::pair<int, Line>> renderBlock(const Block& block, int width, const Theme& theme, const RenderOptions& options);
+  // The summary line for a run of reasoning / tool blocks (exposed for tests).
+  static std::vector<std::pair<int, Line>> renderActivity(const std::vector<const Block*>& group, int width, const Theme& theme,
+                                                          const RenderOptions& options);
   std::string toMarkdown() const;
 
  private:

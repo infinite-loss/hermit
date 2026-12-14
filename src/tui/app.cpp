@@ -15,12 +15,15 @@ class App::Listener : public AgentListener {
  public:
   explicit Listener(App& app) : app_(app) {}
   void onTextDelta(std::string_view text) override {
+    markFirstToken();
     app_.post([a = &app_, s = std::string(text)] { a->appendStream(Block::Kind::Assistant, s); });
   }
   void onReasoningDelta(std::string_view text) override {
+    markFirstToken();
     app_.post([a = &app_, s = std::string(text)] { a->appendStream(Block::Kind::Reasoning, s); });
   }
   void onToolCallStarted(const std::string& name) override {
+    markFirstToken();
     app_.post([a = &app_, name] { a->status_ = "Preparing " + name; });
   }
   void onToolStart(const ToolCall& call, const std::string& summary) override {
@@ -30,11 +33,25 @@ class App::Listener : public AgentListener {
     app_.post([a = &app_, call, result] { a->toolEnded(call, result); });
   }
   void onUsage(const Usage& usage) override {
-    app_.post([a = &app_, usage] { a->usage_ = usage; });
+    // Generation speed: output tokens over the time from the first streamed
+    // token to the end of the response (prompt processing and tools excluded).
+    const std::int64_t ms = firstTokenMs_ ? nowMs() - firstTokenMs_ : 0;
+    firstTokenMs_ = 0;
+    app_.post([a = &app_, usage, ms] {
+      a->usage_ = usage;
+      if (ms > 0 && usage.completionTokens > 0) {
+        a->genTokens_ += usage.completionTokens;
+        a->genMs_ += ms;
+      }
+    });
   }
 
  private:
+  void markFirstToken() {
+    if (!firstTokenMs_) firstTokenMs_ = nowMs();
+  }
   App& app_;
+  std::int64_t firstTokenMs_ = 0;  // worker thread only
 };
 
 App::App(Engine& engine, AppOptions options)
@@ -50,6 +67,7 @@ App::App(Engine& engine, AppOptions options)
     if (h.isString()) history.push_back(h.asString());
   editor_.setHistory(std::move(history));
   showThinking_ = state["thinking"].asBool(true);
+  detailLevel_ = static_cast<int>(std::clamp<std::int64_t>(state["details"].asInt(0), 0, 2));
 
   const auto& agents = engine_.config().agents;
   const std::string wantedAgent = !options_.agent.empty() ? options_.agent : state["agent"].asString();
@@ -114,14 +132,25 @@ Reply App::ask(const PermissionRequest& request) {
 // --------------------------------------------------------------- agent events
 
 void App::appendStream(Block::Kind kind, const std::string& text) {
-  Block* last = transcript_.last();
-  if (!last || last->kind != kind) {
+  // The trailing reasoning / text blocks belong to the message being streamed.
+  // Some servers interleave the two; keep one block of each so the answer is
+  // not cut in pieces (reasoning shows first, as when a session is loaded).
+  Block* target = nullptr;
+  auto& blocks = transcript_.blocks();
+  for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+    if (it->kind != Block::Kind::Assistant && it->kind != Block::Kind::Reasoning) break;
+    if (it->kind == kind) {
+      target = &*it;
+      break;
+    }
+  }
+  if (!target) {
     Block b;
     b.kind = kind;
-    last = &transcript_.add(std::move(b));
+    target = &transcript_.add(std::move(b));
   }
-  last->text += text;
-  ++last->version;
+  target->text += text;
+  ++target->version;
   status_ = kind == Block::Kind::Reasoning ? "Thinking" : "Responding";
 }
 
@@ -172,7 +201,7 @@ void App::toast(const std::string& message, Color color) {
 
 void App::saveState() {
   Json state = engine_.loadState();
-  state.set("theme", theme_->name).set("agent", agentName()).set("thinking", showThinking_);
+  state.set("theme", theme_->name).set("agent", agentName()).set("thinking", showThinking_).set("details", detailLevel_);
   if (model_.valid()) state.set("model", model_.str());
   Json history = Json::array();
   const auto& h = editor_.history();
@@ -420,7 +449,10 @@ void App::updateCompletion() {
     const std::string needle = text.substr(1);
     std::vector<std::pair<int, const Command*>> scored;
     for (const auto& cmd : commands_) {
-      const int score = needle.empty() ? 1 : (cmd.name.rfind(needle, 0) == 0 ? 2000 : fuzzyScore(needle, cmd.name));
+      auto scoreOf = [&](const std::string& n) { return n.rfind(needle, 0) == 0 ? 2000 : fuzzyScore(needle, n); };
+      int score = needle.empty() ? 1 : scoreOf(cmd.name);
+      if (!needle.empty())
+        for (const auto& alias : cmd.aliases) score = std::max(score, scoreOf(alias));
       if (score > 0) scored.emplace_back(score, &cmd);
     }
     std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -480,8 +512,13 @@ void App::submit() {
   if (text.empty()) return;
   if (text[0] == '/' && text.find('\n') == std::string::npos) {
     const std::string name = text.substr(1, text.find(' ') == std::string::npos ? std::string::npos : text.find(' ') - 1);
-    const bool known = std::any_of(commands_.begin(), commands_.end(), [&](const Command& c) { return c.name == name; });
-    // Unknown "/..." falls through as a normal prompt (e.g. a file path).
+    const bool known = std::any_of(commands_.begin(), commands_.end(), [&](const Command& c) { return c.matches(name); });
+    // An unknown "/word" is a mistyped command; anything else with a slash in it
+    // (e.g. a file path) falls through as a normal prompt.
+    if (!known && !name.empty() && name.find('/') == std::string::npos && text.find(' ') == std::string::npos) {
+      toast("Unknown command: " + text + " (type / to list commands)", theme_->warning);
+      return;  // keep the text so it can be corrected
+    }
     if (known) {
       editor_.clear();
       completion_ = Completion{};
@@ -503,12 +540,12 @@ void App::submit() {
 void App::runSlashCommand(const std::string& line) {
   const std::string name = line.substr(1, line.find(' ') == std::string::npos ? std::string::npos : line.find(' ') - 1);
   for (const auto& cmd : commands_) {
-    if (cmd.name == name) {
+    if (cmd.matches(name)) {
       runCommand(cmd);
       return;
     }
   }
-  toast("Unknown command: /" + name, theme_->warning);
+  toast("Unknown command: /" + name + " (type / to list commands)", theme_->warning);
 }
 
 void App::runCommand(const Command& command) {
@@ -523,7 +560,7 @@ void App::runCommand(const Command& command) {
 
 void App::registerCommands() {
   commands_ = {
-      {"new", "Start a new session", U'n', true, [this] { newSession(); }},
+      {"new", "Start a new session", U'n', true, [this] { newSession(); }, {"clear"}},
       {"sessions", "Switch to another session", U'l', true, [this] { openSessionDialog(); }},
       {"models", "Choose the model", U'm', false, [this] { openModelDialog(); }},
       {"agents", "Choose the agent", U'a', false, [this] { openAgentDialog(); }},
@@ -532,12 +569,14 @@ void App::registerCommands() {
       {"mcp", "Show MCP servers and their tools", 0, false, [this] { openMcpDialog(); }},
       {"themes", "Change the color theme", U't', false, [this] { openThemeDialog(); }},
       {"compact", "Summarise the session to free up context", U'c', true, [this] { compact(); }},
-      {"details", "Toggle full tool output", U'd', false,
+      {"details", "Cycle activity view: summary / tool calls / full output", U'd', false,
        [this] {
-         showDetails_ = !showDetails_;
-         toast(showDetails_ ? "Showing full tool output" : "Showing condensed tool output");
+         detailLevel_ = (detailLevel_ + 1) % 3;
+         const char* names[] = {"Thinking and tool calls folded into summaries", "Showing thinking and tool calls",
+                                "Showing full tool output"};
+         toast(names[detailLevel_]);
        }},
-      {"thinking", "Toggle model reasoning", 0, false,
+      {"thinking", "Show or hide reasoning when tool calls are shown", 0, false,
        [this] {
          showThinking_ = !showThinking_;
          toast(showThinking_ ? "Reasoning shown" : "Reasoning hidden");
@@ -550,7 +589,7 @@ void App::registerCommands() {
        }},
       {"reload", "Reload configuration files", 0, true, [this] { reloadConfig(); }},
       {"help", "Show all commands and key bindings", U'h', false, [this] { openPalette(); }},
-      {"exit", "Quit hermit", U'q', false, [this] { quit_ = true; }},
+      {"exit", "Quit hermit", U'q', false, [this] { quit_ = true; }, {"quit", "q"}},
   };
 }
 
@@ -571,6 +610,8 @@ void App::startRun(const std::string& text) {
   escArmedAt_ = 0;
   status_ = "Waiting for " + (model.valid() ? model.model : std::string("model"));
   runStartMs_ = nowMs();
+  genTokens_ = 0;
+  genMs_ = 0;
   cancel_ = CancelToken();
   const CancelToken cancel = cancel_;
   const std::string agent = agentName();
@@ -630,6 +671,11 @@ void App::finishRun(const AgentOutcome& outcome) {
   std::string name = session_.agent.empty() ? agentName() : session_.agent;
   if (!name.empty()) name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
   footer.text = name + " · " + ModelRef::parse(session_.model).model + " · " + elapsed;
+  if (genTokens_ > 0 && genMs_ > 0) {
+    char rate[32];
+    std::snprintf(rate, sizeof rate, "%.1f tok/s", static_cast<double>(genTokens_) * 1000.0 / static_cast<double>(genMs_));
+    footer.text += std::string(" · ") + rate;
+  }
   transcript_.add(std::move(footer));
   usage_ = session_.lastUsage;
 
@@ -935,6 +981,8 @@ void App::compact() {
   compacting_ = true;
   status_ = "Compacting";
   runStartMs_ = nowMs();
+  genTokens_ = 0;
+  genMs_ = 0;
   cancel_ = CancelToken();
   const CancelToken cancel = cancel_;
   const ModelRef model = effectiveModel();

@@ -308,8 +308,13 @@ files listed in `instructions`. `/init` asks the model to write one.
 | `pgup` / `pgdn`, wheel      | scroll the conversation                        |
 | `↑` / `↓`                   | prompt history (at first / last line)          |
 | `@`                         | fuzzy file mention; the file is attached       |
-| `/`                         | slash commands: `/new /sessions /models /agents /connect /permissions /mcp /themes /compact /details /thinking /export /init /reload /help /exit` |
+| `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /themes /compact /details /thinking /export /init /reload /help /exit` (`/quit`, `/q`) |
 | `ctrl+a e k u w`, `alt+b f d` | line editing                                 |
+
+By default the model's thinking and tool calls between two messages are folded into one summary line
+(`▸ Thought, read 3 files, edited app.cpp, ran 2 commands`), so the conversation reads as what the model
+tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls → full tool output.
+`/thinking` hides the reasoning in the expanded views. The choice is remembered.
 
 ## Privacy and safety
 

@@ -65,7 +65,8 @@ void App::draw() {
     promptY = H - 2 - bottomH;
     drawHeader();
     RenderOptions opt;
-    opt.details = showDetails_;
+    opt.details = detailLevel_ == 2;
+    opt.collapseActivity = detailLevel_ == 0;
     opt.thinking = showThinking_;
     opt.spinnerFrame = static_cast<int>(nowMs() / 80);
     transcript_.render(screen_, *theme_, 2, 1, W - 5, std::max(1, promptY - 1), opt);

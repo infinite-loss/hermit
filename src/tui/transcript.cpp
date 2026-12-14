@@ -1,6 +1,7 @@
 #include "tui/transcript.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 
 #include "core/util.hpp"
@@ -161,6 +162,78 @@ std::string toolIcon(const std::string& tool) {
   return "⚙";
 }
 
+namespace {
+
+bool isActivity(const Block& b) { return b.kind == Block::Kind::Reasoning || b.kind == Block::Kind::Tool; }
+
+std::string joinList(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const auto& p : parts) out += (out.empty() ? "" : ", ") + p;
+  return out;
+}
+
+std::string plural(std::size_t n, const char* one, const char* many) {
+  return std::to_string(n) + " " + (n == 1 ? one : many);
+}
+
+}  // namespace
+
+Rows Transcript::renderActivity(const std::vector<const Block*>& group, int width, const Theme& theme, const RenderOptions& opt) {
+  Rows rows;
+  width = std::max(width, 12);
+  const Style muted = fgStyle(theme.textMuted);
+  bool thought = false, todos = false;
+  std::size_t reads = 0, commands = 0, searches = 0, other = 0, failed = 0;
+  std::vector<std::string> edited;
+  const Block* running = nullptr;
+  for (const Block* b : group) {
+    if (b->kind == Block::Kind::Reasoning) {
+      thought = thought || !str::trim(b->text).empty();
+      continue;
+    }
+    if (b->status == Block::ToolStatus::Running) {
+      running = b;
+      continue;
+    }
+    if (b->status == Block::ToolStatus::Failed) ++failed;
+    const std::string& t = b->toolName;
+    if (t == "read") ++reads;
+    else if (t == "edit" || t == "write") {
+      const std::string name = fs::path(b->title).filename().string();
+      if (std::find(edited.begin(), edited.end(), name) == edited.end()) edited.push_back(name);
+    } else if (t == "bash") ++commands;
+    else if (t == "glob" || t == "grep" || t == "list") ++searches;
+    else if (t == "todowrite" || t == "todoread") todos = true;
+    else ++other;
+  }
+  std::vector<std::string> parts;
+  if (thought) parts.push_back("thought");
+  if (reads) parts.push_back("read " + plural(reads, "file", "files"));
+  if (searches) parts.push_back("searched " + plural(searches, "time", "times"));
+  if (!edited.empty())
+    parts.push_back("edited " + (edited.size() <= 3 ? joinList(edited) : plural(edited.size(), "file", "files")));
+  if (commands) parts.push_back("ran " + plural(commands, "command", "commands"));
+  if (other) parts.push_back("used " + plural(other, "other tool", "other tools"));
+  if (todos) parts.push_back("updated the todo list");
+
+  Line line;
+  if (running) {
+    const std::string name = toolIcon(running->toolName) == "⚙" ? running->toolName : capitalize(running->toolName);
+    line.add(std::string(spinnerFrame(opt.spinnerFrame)) + " ", fgStyle(theme.primary));
+    line.add(name + " ", fgStyle(theme.text));
+    line.add(str::replaceAll(str::sanitizeForDisplay(running->title), "\n", " "), muted);
+    if (!parts.empty()) line.add("  · " + joinList(parts), muted);
+  } else {
+    if (parts.empty()) return rows;  // e.g. empty reasoning
+    std::string text = joinList(parts);
+    text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
+    line.add("▸ ", muted).add(text, muted);
+  }
+  if (failed) line.add(" · " + plural(failed, "tool call failed", "tool calls failed"), fgStyle(theme.warning));
+  append(rows, wrapLine(line, width - 2, 2), 2);
+  return rows;
+}
+
 Rows Transcript::renderBlock(const Block& b, int width, const Theme& theme, const RenderOptions& opt) {
   Rows rows;
   width = std::max(width, 12);
@@ -279,25 +352,41 @@ void Transcript::render(Screen& screen, const Theme& theme, int x, int y, int w,
   if (w < 8 || h < 1) return;
   const std::uint64_t key = static_cast<std::uint64_t>(w) * 1000003u ^ std::hash<std::string>{}(theme.name) ^
                             (opt.details ? 0x9e3779b97f4a7c15ull : 0) ^ (opt.thinking ? 0x7f4a7c159e3779b9ull : 0);
-  // Refresh caches and measure.
-  int total = 0;
-  const Block* prev = nullptr;
-  std::vector<int> gaps(blocks_.size(), 0);
-  std::size_t idx = 0;
+  // Refresh caches, fold activity runs, and measure.
+  struct Item {
+    const Rows* rows;
+    bool inlineTool;
+  };
+  std::vector<Item> items;
+  std::deque<Rows> summaries;  // deque: pointers stay valid
+  std::vector<const Block*> group;
+  auto flushGroup = [&] {
+    if (group.empty()) return;
+    summaries.push_back(renderActivity(group, w, theme, opt));
+    if (!summaries.back().empty()) items.push_back({&summaries.back(), false});
+    group.clear();
+  };
   for (auto& b : blocks_) {
+    if (opt.collapseActivity && isActivity(b)) {
+      group.push_back(&b);
+      continue;
+    }
+    flushGroup();
     const bool running = b.kind == Block::Kind::Tool && b.status == Block::ToolStatus::Running;
     if (running || b.cachedVersion != b.version || b.cachedKey != key) {
       b.cached = renderBlock(b, w, theme, opt);
       b.cachedVersion = b.version;
       b.cachedKey = key;
     }
-    if (!b.cached.empty()) {
-      const int gap = (!prev || (inlineTool(*prev) && inlineTool(b))) ? (prev ? 0 : 1) : 1;
-      gaps[idx] = gap;
-      total += gap + static_cast<int>(b.cached.size());
-      prev = &b;
-    }
-    ++idx;
+    if (!b.cached.empty()) items.push_back({&b.cached, inlineTool(b)});
+  }
+  flushGroup();
+
+  int total = 0;
+  std::vector<int> gaps(items.size(), 0);
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    gaps[i] = (i > 0 && items[i - 1].inlineTool && items[i].inlineTool) ? 0 : 1;
+    total += gaps[i] + static_cast<int>(items[i].rows->size());
   }
   total += 1;  // breathing room at the bottom
   // While scrolled back, keep the viewport anchored as new output arrives.
@@ -308,17 +397,13 @@ void Transcript::render(Screen& screen, const Theme& theme, int x, int y, int w,
 
   const int first = std::max(0, total - h - offset_);  // first visible virtual row
   int row = 0;
-  idx = 0;
-  for (auto& b : blocks_) {
-    if (!b.cached.empty()) {
-      row += gaps[idx];
-      for (const auto& [indent, line] : b.cached) {
-        const int sy = y + row - first;
-        if (sy >= y && sy < y + h) screen.putLine(x + indent, sy, w - indent, line);
-        ++row;
-      }
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    row += gaps[i];
+    for (const auto& [indent, line] : *items[i].rows) {
+      const int sy = y + row - first;
+      if (sy >= y && sy < y + h) screen.putLine(x + indent, sy, w - indent, line);
+      ++row;
     }
-    ++idx;
     if (row - first >= h) break;
   }
   // Scroll indicator

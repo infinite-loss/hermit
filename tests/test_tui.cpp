@@ -466,6 +466,66 @@ TEST(transcript_renders_blocks) {
   CHECK(Transcript::renderBlock(thinking, 60, theme, opt).empty());
 }
 
+TEST(transcript_folds_reasoning_and_tool_calls_into_summaries) {
+  const Theme& theme = ThemeRegistry::find("hermit");
+  auto tool = [](const char* name, const char* title, Block::ToolStatus status) {
+    Block b;
+    b.kind = Block::Kind::Tool;
+    b.toolName = name;
+    b.title = title;
+    b.status = status;
+    b.output = "line1\nline2";
+    return b;
+  };
+  Block thinking;
+  thinking.kind = Block::Kind::Reasoning;
+  thinking.text = "let me look";
+  Block r1 = tool("read", "src/a.cpp", Block::ToolStatus::Done), r2 = tool("read", "src/b.cpp", Block::ToolStatus::Done);
+  Block e1 = tool("edit", "src/a.cpp", Block::ToolStatus::Done), e2 = tool("write", "src/a.cpp", Block::ToolStatus::Done);
+  Block sh = tool("bash", "make test", Block::ToolStatus::Failed);
+  RenderOptions opt;
+  auto rows = Transcript::renderActivity({&thinking, &r1, &r2, &e1, &e2, &sh}, 120, theme, opt);
+  CHECK_EQ(rows.size(), std::size_t(1));
+  CHECK_EQ(plain(rows[0].second), std::string("▸ Thought, read 2 files, edited a.cpp, ran 1 command · 1 tool call failed"));
+
+  Block running = tool("bash", "make", Block::ToolStatus::Running);
+  rows = Transcript::renderActivity({&r1, &running}, 120, theme, opt);
+  CHECK(plain(rows.at(0).second).find("Bash make  · read 1 file") != std::string::npos);
+
+  Block empty;
+  empty.kind = Block::Kind::Reasoning;
+  CHECK(Transcript::renderActivity({&empty}, 120, theme, opt).empty());
+
+  // Collapsed: the user sees prompt, one summary, and the answer.
+  Transcript t;
+  Block user;
+  user.kind = Block::Kind::User;
+  user.text = "fix it";
+  Block answer;
+  answer.kind = Block::Kind::Assistant;
+  answer.text = "Fixed the bug.";
+  for (const Block& b : {user, thinking, r1, sh, answer}) t.add(b);
+  Screen s;
+  s.resize(80, 20);
+  auto screenText = [&](const RenderOptions& o) {
+    s.clear(theme.base());
+    t.render(s, theme, 0, 0, 78, 20, o);
+    std::string all;
+    for (int y = 0; y < 20; ++y) all += s.rowText(y) + "\n";
+    return all;
+  };
+  opt.collapseActivity = true;
+  std::string text = screenText(opt);
+  CHECK(text.find("▸ Thought, read 1 file, ran 1 command") != std::string::npos);
+  CHECK(text.find("Fixed the bug.") != std::string::npos);
+  CHECK(text.find("let me look") == std::string::npos);
+  CHECK(text.find("make test") == std::string::npos);
+  opt.collapseActivity = false;
+  text = screenText(opt);
+  CHECK(text.find("let me look") != std::string::npos);
+  CHECK(text.find("make test") != std::string::npos);
+}
+
 TEST(transcript_neutralises_escape_sequences_from_tools_and_models) {
   const Theme& theme = ThemeRegistry::find("hermit");
   Block b;

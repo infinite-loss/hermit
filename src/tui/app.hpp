@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <future>
@@ -46,6 +47,10 @@ class App : private PermissionPrompter {
     char32_t leaderKey = 0;   // ctrl+x <key>
     bool needsIdle = false;   // not while the agent is working
     std::function<void()> action;
+    std::vector<std::string> aliases = {};  // other names that run it ("/quit")
+    bool matches(std::string_view n) const {
+      return n == name || std::find(aliases.begin(), aliases.end(), n) != aliases.end();
+    }
   };
   struct PendingPermission {
     PermissionRequest request;
@@ -155,6 +160,7 @@ class App : private PermissionPrompter {
   bool compacting_ = false;
   CancelToken cancel_;
   std::int64_t runStartMs_ = 0;
+  std::int64_t genTokens_ = 0, genMs_ = 0;  // output tokens and streaming time of the current run
   std::string status_;
   std::deque<std::string> queued_;
   std::thread worker_;
@@ -163,7 +169,9 @@ class App : private PermissionPrompter {
   std::unique_ptr<Listener> listener_;
 
   std::deque<std::shared_ptr<PendingPermission>> permissions_;
-  bool showDetails_ = false, showThinking_ = true;
+  // 0: reasoning and tool calls folded into summary lines, 1: shown, 2: shown with full tool output.
+  int detailLevel_ = 0;
+  bool showThinking_ = true;
   bool leader_ = false;
   std::int64_t escArmedAt_ = 0;
   std::string toast_;
