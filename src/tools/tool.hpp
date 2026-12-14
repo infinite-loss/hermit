@@ -1,0 +1,112 @@
+// Tool abstraction (Command pattern) and the registry that owns the tools.
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/json.hpp"
+#include "core/util.hpp"
+#include "llm/types.hpp"
+#include "permission/permission.hpp"
+
+namespace hermit {
+
+struct TodoItem {
+  std::string content;
+  std::string status;  // pending | in_progress | completed | cancelled
+};
+
+// Thread-safe todo list shared between the agent and the UI.
+class TodoList {
+ public:
+  void set(std::vector<TodoItem> items);
+  std::vector<TodoItem> get() const;
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<TodoItem> items_;
+};
+
+struct ToolContext {
+  fs::path root;  // project directory; relative paths resolve against it
+  PermissionService* permissions = nullptr;
+  TodoList* todos = nullptr;
+  CancelToken cancel;
+};
+
+struct ToolResult {
+  std::string output;  // what the model sees
+  bool isError = false;
+  std::string title;  // short summary for the UI
+  std::string diff;   // unified diff for file modifications (UI only)
+};
+
+class ToolError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+class Tool {
+ public:
+  virtual ~Tool() = default;
+  virtual std::string name() const = 0;
+  virtual std::string description() const = 0;
+  virtual Json parameters() const = 0;  // JSON schema
+  // Which permission governs this tool ("edit" covers write and edit).
+  virtual std::string permission() const { return name(); }
+  // One-line description of a call for the UI, before it runs.
+  virtual std::string summarize(const Json& args, const ToolContext& ctx) const;
+  // Throws ToolError / PermissionDenied; both are reported back to the model.
+  virtual ToolResult execute(const Json& args, ToolContext& ctx) = 0;
+
+ protected:
+  // First present string among several accepted spellings of a parameter.
+  static std::string stringArg(const Json& args, std::initializer_list<const char*> keys, bool required = true);
+  static fs::path resolvePath(const ToolContext& ctx, const std::string& path);
+  // Checks `permission` for the path plus external_directory when it lies
+  // outside the project root.
+  static void authorizePath(ToolContext& ctx, const std::string& permission, const fs::path& path, const std::string& title,
+                            const std::string& detail = {});
+};
+
+// Thread-safe: MCP servers register their tools from background threads
+// while the agent is reading the registry.
+class ToolRegistry {
+ public:
+  ToolRegistry() = default;
+  ToolRegistry(ToolRegistry&& other) noexcept : tools_(std::move(other.tools_)) {}
+
+  void add(std::unique_ptr<Tool> tool);
+  // Only call while no tool of that name can be executing.
+  bool remove(std::string_view name);
+  Tool* find(std::string_view name) const;
+  std::vector<Tool*> all() const;
+  // Tool specs for the model, without tools the ruleset denies outright.
+  std::vector<ToolSpec> specs(const Ruleset& rules) const;
+
+  // The standard tool set.
+  static ToolRegistry withBuiltins();
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::unique_ptr<Tool>> tools_;
+};
+
+// Factories for the built-in tools.
+std::unique_ptr<Tool> makeReadTool();
+std::unique_ptr<Tool> makeWriteTool();
+std::unique_ptr<Tool> makeEditTool();
+std::unique_ptr<Tool> makeBashTool();
+std::unique_ptr<Tool> makeGlobTool();
+std::unique_ptr<Tool> makeGrepTool();
+std::unique_ptr<Tool> makeListTool();
+std::unique_ptr<Tool> makeTodoWriteTool();
+std::unique_ptr<Tool> makeTodoReadTool();
+
+// Directories never descended into by search tools.
+bool isIgnoredDir(std::string_view name);
+
+}  // namespace hermit

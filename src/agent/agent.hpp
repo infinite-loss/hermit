@@ -1,0 +1,59 @@
+// The agent loop: ask the model, run the tools it requests, repeat.
+#pragma once
+
+#include <functional>
+#include <string>
+
+#include "llm/types.hpp"
+#include "session/session.hpp"
+#include "tools/tool.hpp"
+
+namespace hermit {
+
+// Observer for everything that happens during a run. Called on the thread
+// that executes Agent::run.
+class AgentListener : public StreamListener {
+ public:
+  virtual void onToolStart(const ToolCall& call, const std::string& summary) = 0;
+  virtual void onToolEnd(const ToolCall& call, const ToolResult& result) = 0;
+  virtual void onAssistantMessage(const Message& message) { (void)message; }
+  virtual void onUsage(const Usage& usage) { (void)usage; }
+};
+
+struct AgentOutcome {
+  enum class Status { Completed, Cancelled, Failed, StepLimit };
+  Status status = Status::Completed;
+  std::string error;
+};
+
+struct AgentRunOptions {
+  std::string model;
+  std::string systemPrompt;
+  fs::path root;
+  int maxSteps = 100;
+  std::function<void(const Session&)> checkpoint;  // persist after each step
+};
+
+class Agent {
+ public:
+  Agent(LlmClient& client, const ToolRegistry& tools, PermissionService& permissions, TodoList& todos)
+      : client_(client), tools_(tools), permissions_(permissions), todos_(todos) {}
+
+  // Continues the session from its current messages (the caller appends the
+  // user message). The session always ends in a state that is valid to send
+  // to the endpoint again.
+  AgentOutcome run(Session& session, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel);
+
+ private:
+  ToolResult executeCall(const ToolCall& call, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel,
+                         int repeatCount);
+
+  LlmClient& client_;
+  const ToolRegistry& tools_;
+  PermissionService& permissions_;
+  TodoList& todos_;
+};
+
+Json toolMeta(const ToolCall& call, const ToolResult& result);
+
+}  // namespace hermit
