@@ -110,6 +110,10 @@ TEST(client_wire_format_for_tool_round_trip) {
   CHECK_EQ(a["tool_calls"].at(0)["type"].asString(), std::string("function"));
   CHECK_EQ(a["tool_calls"].at(0)["function"]["arguments"].asString(), std::string("{\"command\":\"ls\"}"));
   CHECK(!a.contains("reasoning"));
+  CHECK(!a.contains("reasoning_content"));
+  // Sent back when asked, so the model keeps its train of thought across tool calls.
+  CHECK_EQ(OpenAiClient::messageToWire(assistant, "reasoning_content")["reasoning_content"].asString(),
+           std::string("private thoughts"));
   Message tool;
   tool.role = Role::Tool;
   tool.toolCallId = "c1";

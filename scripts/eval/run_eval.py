@@ -30,6 +30,8 @@ MODES = {
     "build": {"agent": "build", "orchestrate": {}},
     "orchestrate": {"agent": "orchestrate", "orchestrate": {}},
     "orchestrate-noreview": {"agent": "orchestrate", "orchestrate": {"review": False}},
+    # A/B: drop the model's earlier reasoning from requests (hermit's behaviour before reasoningField).
+    "build-noreasoning": {"agent": "build", "orchestrate": {}, "provider": {"reasoningField": ""}},
 }
 
 
@@ -102,7 +104,7 @@ def run_one(args, task, mode, rep, out_dir):
     data_home = run_dir / "data"
     config = {
         "model": f"eval/{args.model}",
-        "provider": {"eval": {"baseUrl": args.base_url, "timeoutSeconds": 900}},
+        "provider": {"eval": {"baseUrl": args.base_url, "timeoutSeconds": 900, **MODES[mode].get("provider", {})}},
         "sandbox": {"enabled": True, "image": args.image, "env": {"PYTHONDONTWRITEBYTECODE": "1"}},
         "maxSteps": args.max_steps,
         "orchestrate": MODES[mode]["orchestrate"],

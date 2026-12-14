@@ -87,6 +87,7 @@ programs, or make hermit contact other servers.
       "tls": { "verify": true, "caFile": "~/certs/internal-ca.pem" },
       "timeoutSeconds": 600,                    // max silence while waiting for the model
       "includeUsage": true,                     // send stream_options.include_usage
+      "reasoningField": "reasoning_content",    // field that sends earlier reasoning back ("" = don't)
       "options": { "temperature": 0.2 }         // merged into every request body
     }
   },

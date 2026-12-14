@@ -133,6 +133,7 @@ Config ConfigLoader::fromJson(const Json& json) {
     pc.caFile = fsutil::expandHome(p["tls"]["caFile"].asString()).string();
     pc.timeoutSeconds = static_cast<int>(std::clamp<std::int64_t>(p["timeoutSeconds"].asInt(600), 1, 86400));
     pc.includeUsage = p["includeUsage"].asBool(true);
+    if (p.contains("reasoningField")) pc.reasoningField = p["reasoningField"].asString();
     pc.options = p["options"];
     for (const auto& [modelId, m] : p["models"].members()) {
       ModelConfig mc;

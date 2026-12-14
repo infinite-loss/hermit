@@ -144,13 +144,14 @@ ConnectOptions OpenAiClient::connectOptions(const CancelToken& cancel) const {
   return opts;
 }
 
-Json OpenAiClient::messageToWire(const Message& m) {
+Json OpenAiClient::messageToWire(const Message& m, const std::string& reasoningField) {
   Json j = Json::object();
   j.set("role", roleName(m.role));
   switch (m.role) {
     case Role::Assistant: {
       if (m.content.empty() && !m.toolCalls.empty()) j.set("content", nullptr);
       else j.set("content", m.content);
+      if (!reasoningField.empty() && !m.reasoning.empty()) j.set(reasoningField, m.reasoning);
       if (!m.toolCalls.empty()) {
         Json calls = Json::array();
         for (const auto& c : m.toolCalls) {
@@ -186,7 +187,7 @@ void OpenAiClient::appendImageParts(Json& parts, const std::vector<ImagePart>& i
   }
 }
 
-Json OpenAiClient::messagesToWire(const std::vector<Message>& messages) {
+Json OpenAiClient::messagesToWire(const std::vector<Message>& messages, const std::string& reasoningField) {
   // The OpenAI API only allows text in tool results, so images returned by
   // tools follow the batch of tool results as one user message.
   Json out = Json::array();
@@ -201,7 +202,7 @@ Json OpenAiClient::messagesToWire(const std::vector<Message>& messages) {
   };
   for (const auto& m : messages) {
     if (m.role != Role::Tool) flush();
-    out.push(messageToWire(m));
+    out.push(messageToWire(m, reasoningField));
     if (m.role == Role::Tool) pending.insert(pending.end(), m.images.begin(), m.images.end());
   }
   flush();
@@ -211,7 +212,7 @@ Json OpenAiClient::messagesToWire(const std::vector<Message>& messages) {
 Json OpenAiClient::buildBody(const ChatRequest& request) const {
   Json body = provider_.options.isObject() ? provider_.options : Json::object();
   body.set("model", request.model);
-  body.set("messages", messagesToWire(request.messages));
+  body.set("messages", messagesToWire(request.messages, provider_.reasoningField));
   body.set("stream", true);
   if (provider_.includeUsage) body.set("stream_options", Json::object().set("include_usage", true));
   if (!request.tools.empty()) {

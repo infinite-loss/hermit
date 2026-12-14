@@ -31,6 +31,10 @@ struct ProviderConfig {
   std::string caFile;
   int timeoutSeconds = 600;
   bool includeUsage = true;  // send stream_options.include_usage
+  // Field that carries the model's earlier reasoning back to the endpoint on
+  // assistant messages ("" = do not send it). Chat templates of reasoning models
+  // render it, so the model keeps its train of thought across tool calls.
+  std::string reasoningField = "reasoning_content";
   Json options;              // extra fields merged into every request body
 
   const ModelConfig* findModel(std::string_view id) const;
