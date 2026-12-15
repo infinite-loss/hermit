@@ -105,6 +105,32 @@ TEST(agent_answers_without_tools) {
   CHECK_EQ(req.tools.size(), std::size_t(9));
 }
 
+TEST(agent_recovers_when_a_response_hits_the_output_limit) {
+  AgentFixture f;
+  ChatResult cut = test::FakeLlm::text("");
+  cut.message.reasoning = std::string(10000, 'r');
+  cut.finishReason = "length";
+  f.llm.script.push_back(cut);
+  f.llm.script.push_back(test::FakeLlm::text("Done in steps."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // user, cut assistant, nudge, assistant
+  CHECK_EQ(f.session.messages.size(), std::size_t(4));
+  CHECK(f.session.messages[1].reasoning.size() < 2100);  // the runaway reasoning is not sent back whole
+  CHECK(f.session.messages[2].role == Role::User);
+  CHECK(f.session.messages[2].content.find("output token limit") != std::string::npos);
+  CHECK(f.session.messages[2].meta["notice"].isString());
+  CHECK_EQ(f.llm.requests.size(), std::size_t(2));
+
+  // It gives up after two retries.
+  AgentFixture g;
+  for (int i = 0; i < 3; ++i) g.llm.script.push_back(cut);
+  out = g.run();
+  CHECK(out.status == AgentOutcome::Status::Failed);
+  CHECK(out.error.find("output token limit") != std::string::npos);
+  CHECK_EQ(g.llm.requests.size(), std::size_t(3));
+}
+
 TEST(agent_runs_tools_and_feeds_results_back) {
   AgentFixture f;
   fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");

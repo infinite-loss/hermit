@@ -18,6 +18,8 @@ class AgentListener : public StreamListener {
   virtual void onToolEnd(const ToolCall& call, const ToolResult& result) = 0;
   virtual void onAssistantMessage(const Message& message) { (void)message; }
   virtual void onUsage(const Usage& usage) { (void)usage; }
+  // Something the agent loop did on its own that the user should know about.
+  virtual void onNotice(const std::string& text) { (void)text; }
 };
 
 struct AgentOutcome {

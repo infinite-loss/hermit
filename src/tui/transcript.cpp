@@ -299,6 +299,12 @@ void Transcript::load(const Session& session, std::size_t agentIndex) {
     switch (m.role) {
       case Role::User: {
         Block b;
+        if (m.meta["notice"].isString()) {  // added by the agent loop, not typed by the user
+          b.kind = Block::Kind::Info;
+          b.text = m.meta["notice"].asString();
+          add(std::move(b));
+          break;
+        }
         b.kind = Block::Kind::User;
         b.agentIndex = agentIndex;
         b.text = m.meta["display"].isString() ? m.meta["display"].asString() : m.content;

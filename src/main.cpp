@@ -66,6 +66,10 @@ class HeadlessListener : public AgentListener {
       std::fprintf(stderr, "  ! %s: %s\n", call.name.c_str(),
                    utf8::truncate(str::replaceAll(str::sanitizeForDisplay(result.output), "\n", " "), 200).c_str());
   }
+  void onNotice(const std::string& text) override {
+    breakLine();
+    std::fprintf(stderr, "hermit: %s\n", str::sanitizeForDisplay(text).c_str());
+  }
   void breakLine() {
     if (midLine_) std::fputc('\n', stdout);
     std::fflush(stdout);

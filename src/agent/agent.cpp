@@ -2,6 +2,22 @@
 
 namespace hermit {
 
+namespace {
+
+// How often a response that hit the output token limit before calling a tool
+// is cut short and retried before the run fails. Small local models sometimes
+// draft whole files in their reasoning instead of writing them with a tool.
+constexpr int kMaxLengthRecoveries = 2;
+constexpr std::size_t kKeptReasoning = 2000;
+
+const char* kLengthNudge =
+    "[hermit] Your previous response was cut off: it reached the output token limit before you called a tool, "
+    "so none of it took effect. Do not draft whole files or long deliberations in your reasoning. Decide on the "
+    "next concrete step and take it now with a tool call (write or edit a file in parts, run a command), then "
+    "continue step by step.";
+
+}  // namespace
+
 Json toolMeta(const ToolCall& call, const ToolResult& result) {
   Json meta = Json::object();
   meta.set("tool", call.name).set("title", result.title);
@@ -77,6 +93,7 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
   };
   std::string lastSignature;
   int repeats = 0;
+  int lengthRecoveries = 0;
 
   for (int step = 0; step < options.maxSteps; ++step) {
     if (cancel.cancelled()) {
@@ -119,6 +136,25 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
     checkpoint();
 
     if (result.message.toolCalls.empty()) {
+      if (result.finishReason == "length" && lengthRecoveries < kMaxLengthRecoveries && !cancel.cancelled()) {
+        ++lengthRecoveries;
+        // Keep the start of the runaway reasoning (the plan), not all of it:
+        // sending tens of thousands of tokens back invites more of the same.
+        Message& cut = session.messages.back();
+        if (cut.reasoning.size() > kKeptReasoning)
+          cut.reasoning = utf8::truncate(cut.reasoning, kKeptReasoning) + "\n[... cut by hermit: output limit reached]";
+        Message nudge;
+        nudge.role = Role::User;
+        nudge.content = kLengthNudge;
+        const std::string notice = "The response hit the output token limit before any tool call; asked the model to "
+                                   "continue in smaller steps (" + std::to_string(lengthRecoveries) + "/" +
+                                   std::to_string(kMaxLengthRecoveries) + ")";
+        nudge.meta = Json::object().set("notice", notice);
+        session.messages.push_back(std::move(nudge));
+        listener.onNotice(notice);
+        checkpoint();
+        continue;
+      }
       if (result.finishReason == "length") {
         outcome.status = AgentOutcome::Status::Failed;
         outcome.error = "the response was cut off because it reached the output token limit";

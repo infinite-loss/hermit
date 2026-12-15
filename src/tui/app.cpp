@@ -32,6 +32,14 @@ class App::Listener : public AgentListener {
   void onToolEnd(const ToolCall& call, const ToolResult& result) override {
     app_.post([a = &app_, call, result] { a->toolEnded(call, result); });
   }
+  void onNotice(const std::string& text) override {
+    app_.post([a = &app_, text] {
+      Block b;
+      b.kind = Block::Kind::Info;
+      b.text = text;
+      a->transcript_.add(std::move(b));
+    });
+  }
   void onUsage(const Usage& usage) override {
     // Generation speed: output tokens over the time from the first streamed
     // token to the end of the response (prompt processing and tools excluded).
