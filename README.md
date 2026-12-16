@@ -264,13 +264,14 @@ touched by a rollback. The agent therefore needs a git repository.
 ### Measuring it: the eval
 
 `scripts/eval/` holds coding tasks (Python and C++: bug fixes, new features, multi-file API changes, CMake
-wiring), each a starting repository, a prompt, **hidden** checks the agent never sees and a reference solution.
+wiring, and procedural 3D meshes the model has to render and look at: `mesh_bicycle`, `mesh_tree`), each a starting repository, a prompt, **hidden** checks the agent never sees and a reference solution.
 
 ```sh
 python3 scripts/eval/run_eval.py --validate          # every check fails before and passes with the solution
 python3 scripts/eval/run_eval.py --modes build,orchestrate,orchestrate-noreview --reps 3 --jobs 8
 ```
 
+A run that exceeds `--timeout` (default 600 s) is interrupted and whatever it wrote so far is checked.
 Every run gets a fresh git repository, isolated config and data directories, and runs with the sandbox on;
 the hidden checks run offline in the sandbox image too. Results go to `results.jsonl` with the orchestrator's
 per-step outcomes (approved / rejected / verify_failed / ...), and a pass-rate table is printed at the end. Add a

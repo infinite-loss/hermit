@@ -18,6 +18,7 @@ import concurrent.futures as cf
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -116,13 +117,19 @@ def run_one(args, task, mode, rep, out_dir):
     env = dict(os.environ, HERMIT_CONFIG=str(config_path), XDG_DATA_HOME=str(data_home))
     cmd = [args.hermit, "run", "--yes", "--agent", MODES[mode]["agent"], "-C", str(repo), spec["prompt"]]
     start = time.time()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout, env=env)
-        exit_code, stdout, stderr = r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired as e:
+        stdout, stderr = proc.communicate(timeout=args.timeout)
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        # Interrupt like Ctrl-C so hermit stops its sandbox container; what it wrote so far is still checked.
+        proc.send_signal(signal.SIGINT)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
         exit_code = "timeout"
-        stdout = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        stderr = (e.stderr or b"").decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
     seconds = time.time() - start
     (run_dir / "stdout.txt").write_text(stdout)
     (run_dir / "stderr.txt").write_text(stderr)
@@ -183,7 +190,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--model", default="inkling-mini")
     ap.add_argument("--image", default="hermit-sandbox:latest")
-    ap.add_argument("--timeout", type=int, default=1800, help="seconds per run")
+    ap.add_argument("--timeout", type=int, default=600, help="seconds per run; the run is interrupted and its work so far is checked")
     ap.add_argument("--max-steps", type=int, default=500)
     ap.add_argument("--no-vision", action="store_true", help="do not send images to the model (the read tool refuses them)")
     ap.add_argument("--out", default="", help="directory for run artefacts (default: a temp dir)")

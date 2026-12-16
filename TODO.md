@@ -35,6 +35,22 @@ To do:
       plus the `mode` field and the engine hook), or keep only the parts that help (e.g. hermit-run verification).
 - [ ] Measure the reviewer calibration (scratchpad experiment: 36/36 correct on planted bugs) on real diffs.
 
+## Mesh generation: where Inkling struggles
+
+First runs, 2026-12-16 (build agent, vision on, each run stopped by hand after 21-24 minutes):
+
+| task         | passed | what went wrong                                                                  |
+|--------------|--------|----------------------------------------------------------------------------------|
+| mesh_bicycle | 2/4    | single details (hub 1 cm too wide, 4% open edges); all four look like bicycles  |
+| mesh_tree    | 0/3    | all three: a trunk, a few thick boughs, leaves wrapped around them; 17-22 branch crossings where 30 are required |
+
+- The tree is the task that separates: the model passes what it can measure (sizes, counts, watertightness)
+  and misses the overall form, even after looking at 14-15 renders of its own work.
+- [ ] Rerun both with the 10 minute cut-off and >=5 reps for real pass rates.
+- [ ] Try to move the tree: a sub-agent that only critiques the render against the spec; a prompt that asks for
+      the branching structure first and leaves last; a side-by-side with a reference photo.
+- [ ] The checker measures structure, not looks. Consider a vision judge on the render.
+
 ## Housekeeping
 
 - [ ] Clean up sandbox containers left by crashes on startup (they are labelled `org.hermit.pid`).
