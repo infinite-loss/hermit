@@ -59,7 +59,7 @@ def respond(body):
     if last.get("role") == "tool":
         return words("Done. The tool returned:\n\n```\n" + (last.get("content") or "")[:200] + "\n```\n")
     if "mcp" in prompt:
-        builtin = {"read", "write", "edit", "bash", "glob", "grep", "list", "todowrite", "todoread"}
+        builtin = {"read", "write", "edit", "bash", "glob", "grep", "list", "todowrite", "todoread", "task"}
         names = [t["function"]["name"] for t in body.get("tools", []) if t["function"]["name"] not in builtin]
         if names:
             target = next((n for n in names if n.endswith("echo")), names[0])

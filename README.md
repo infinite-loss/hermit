@@ -125,6 +125,7 @@ defaults → `permission` → agent → model → "always" approvals of the sess
 | `bash`               | each command of the command line        | bash                    |
 | `glob` `grep` `list` | search directory                        | glob, grep, list        |
 | `todo`               | —                                       | todowrite, todoread     |
+| `task`               | —                                       | task (sub-agents)       |
 | `external_directory` | absolute path outside the project root  | all file tools, bash    |
 | `doom_loop`          | tool name                               | 3rd identical tool call |
 | `<server>_<tool>`    | —                                       | that MCP tool           |
@@ -289,6 +290,17 @@ tools are sent in a user message right after the tool results. Models without `"
 images: mentions of image files are skipped and `read` explains that the model is not configured for them.
 Images stay in the session history and are re-sent with every request, like any other message.
 
+### Sub-agents
+
+The `task` tool lets the model hand a self-contained job (a search through the codebase, an investigation, an
+independent change) to a sub-agent. The sub-agent starts with an empty conversation, gets only the prompt the
+model wrote for it, works with the same model, tools and permissions, and returns its final message as the tool
+result, so its file reads and command output stay out of the main context. Its tool calls are shown as they
+happen; its conversation is not saved.
+
+Sub-agents run one at a time and cannot launch sub-agents themselves. The roles of the orchestrate agent do not
+get the tool. Turn it off with `"permission": { "task": "deny" }`, or make it ask with `"task": "ask"`.
+
 ### Rules for the model
 
 `AGENTS.md` in the project root and `~/.config/hermit/AGENTS.md` are appended to the system prompt, as are the
@@ -339,7 +351,7 @@ src/net          Url, Transport (Strategy) + TransportFactory (Abstract Factory)
 src/llm          LlmClient interface, OpenAiClient, StreamAccumulator
 src/config       layered config loader
 src/permission   Ruleset, PermissionService, PermissionPrompter (interface implemented by the UI)
-src/tools        Tool (Command) + ToolRegistry; read, write, edit, bash, glob, grep, list, todo*
+src/tools        Tool (Command) + ToolRegistry; read, write, edit, bash, glob, grep, list, todo*, task
 src/mcp          McpTransport (Strategy: stdio subprocess / Streamable HTTP), McpClient (dual-era protocol),
                  McpManager + McpTool (Adapter into the ToolRegistry)
 src/session      Session, SessionStore (Repository)
@@ -358,7 +370,7 @@ tests replace sockets and the model with scripted fakes.
 
 ## Not included (compared to opencode)
 
-LSP, web fetch / search, model-initiated sub-agents (the orchestrate agent's roles are fixed), undo/redo snapshots, session sharing, plugins, custom slash
+LSP, web fetch / search, nested or parallel sub-agents, undo/redo snapshots, session sharing, plugins, custom slash
 commands, pasting images from the clipboard, syntax highlighting inside code blocks, and providers that are not
 OpenAI-compatible. Inline `<think>` tags are shown as text; `reasoning_content` / `reasoning` deltas are shown
 as thinking.

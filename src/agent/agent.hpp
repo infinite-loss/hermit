@@ -52,6 +52,7 @@ class Agent {
   AgentOutcome run(Session& session, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel);
 
  private:
+  class Subagents;
   ToolResult executeCall(const ToolCall& call, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel,
                          int repeatCount);
 

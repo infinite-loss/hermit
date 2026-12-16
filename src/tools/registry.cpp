@@ -106,6 +106,7 @@ ToolRegistry ToolRegistry::withBuiltins() {
   r.add(makeListTool());
   r.add(makeTodoWriteTool());
   r.add(makeTodoReadTool());
+  r.add(makeTaskTool());
   return r;
 }
 

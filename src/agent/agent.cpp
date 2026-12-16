@@ -16,7 +16,78 @@ const char* kLengthNudge =
     "next concrete step and take it now with a tool call (write or edit a file in parts, run a command), then "
     "continue step by step.";
 
+const char* kSubagentRole =
+    "You are a SUB-AGENT. Another agent delegated the task in the next message to you; it sees only your final "
+    "message, not your tool calls or anything else you write, and you cannot ask it or the user questions.\n"
+    "- Do exactly the task you were given, nothing more.\n"
+    "- When you are done, reply with a self-contained report: the answer or what you changed, with the file paths, "
+    "names and line numbers the other agent needs. Be specific and brief; do not paste whole files.\n"
+    "- If you could not complete the task, say exactly what is missing and what you found out.";
+
+// Shows a sub-agent's tool calls to the user, but not its text: that goes to
+// the parent agent as the tool result.
+class SubagentListener : public AgentListener {
+ public:
+  explicit SubagentListener(AgentListener& parent) : parent_(parent) {}
+  void onTextDelta(std::string_view) override {}
+  void onReasoningDelta(std::string_view) override {}
+  void onToolCallStarted(const std::string& name) override { parent_.onToolCallStarted(name); }
+  void onToolStart(const ToolCall& call, const std::string& summary) override {
+    ++toolCalls;
+    parent_.onToolStart(call, summary);
+  }
+  void onToolEnd(const ToolCall& call, const ToolResult& result) override { parent_.onToolEnd(call, result); }
+  void onNotice(const std::string& text) override { parent_.onNotice(text); }
+  int toolCalls = 0;
+
+ private:
+  AgentListener& parent_;
+};
+
 }  // namespace
+
+// Runs sub-agents for the tools of one parent run: same model, permissions
+// and tools (minus the task tool, so sub-agents cannot nest), fresh history.
+class Agent::Subagents : public SubagentRunner {
+ public:
+  Subagents(Agent& agent, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel)
+      : agent_(agent), options_(options), listener_(listener), cancel_(cancel) {}
+
+  SubagentResult run(const std::string& prompt) override {
+    ToolRegistry tools;
+    for (Tool* t : agent_.tools_.all())
+      if (t->name() != kTaskToolName) tools.add(std::make_unique<ForwardingTool>(*t));
+    TodoList todos;  // its own, so it does not overwrite the list the user sees
+    AgentRunOptions o = options_;
+    o.systemPrompt += std::string(o.systemPrompt.empty() ? "" : "\n\n") + "<role>\n" + kSubagentRole + "\n</role>";
+    o.shouldStop = nullptr;
+    o.checkpoint = nullptr;  // sub-agent conversations are not persisted
+    Session session = Session::create(options_.root.string());
+    session.messages.push_back(Message{Role::User, prompt, {}, {}, {}, {}});
+
+    SubagentListener listener(listener_);
+    Agent sub(agent_.client_, tools, agent_.permissions_, todos);
+    const AgentOutcome outcome = sub.run(session, o, listener, cancel_);
+    if (outcome.status == AgentOutcome::Status::Cancelled) throw CancelledError();
+
+    SubagentResult result;
+    result.toolCalls = listener.toolCalls;
+    result.ok = outcome.status == AgentOutcome::Status::Completed;
+    result.error = outcome.error;
+    for (auto it = session.messages.rbegin(); it != session.messages.rend(); ++it) {
+      if (it->role != Role::Assistant || str::trim(it->content).empty()) continue;
+      result.text = str::trim(it->content);
+      break;
+    }
+    return result;
+  }
+
+ private:
+  Agent& agent_;
+  const AgentRunOptions& options_;
+  AgentListener& listener_;
+  const CancelToken& cancel_;
+};
 
 Json toolMeta(const ToolCall& call, const ToolResult& result) {
   Json meta = Json::object();
@@ -36,6 +107,8 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
   ctx.runner = options.runner;
   ctx.vision = options.vision;
   ctx.cancel = cancel;
+  Subagents subagents(*this, options, listener, cancel);
+  ctx.subagents = &subagents;
 
   Tool* tool = tools_.find(call.name);
   Json args;

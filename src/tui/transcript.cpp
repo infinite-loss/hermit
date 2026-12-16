@@ -159,6 +159,7 @@ std::string toolIcon(const std::string& tool) {
   if (tool == "glob" || tool == "grep") return "✱";
   if (tool == "bash") return "$";
   if (tool == "todowrite" || tool == "todoread") return "☰";
+  if (tool == "task") return "◈";
   return "⚙";
 }
 
@@ -183,7 +184,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
   width = std::max(width, 12);
   const Style muted = fgStyle(theme.textMuted);
   bool thought = false, todos = false;
-  std::size_t reads = 0, commands = 0, searches = 0, other = 0, failed = 0;
+  std::size_t reads = 0, commands = 0, searches = 0, tasks = 0, other = 0, failed = 0;
   std::vector<std::string> edited;
   const Block* running = nullptr;
   for (const Block* b : group) {
@@ -204,6 +205,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
     } else if (t == "bash") ++commands;
     else if (t == "glob" || t == "grep" || t == "list") ++searches;
     else if (t == "todowrite" || t == "todoread") todos = true;
+    else if (t == "task") ++tasks;
     else ++other;
   }
   std::vector<std::string> parts;
@@ -213,6 +215,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
   if (!edited.empty())
     parts.push_back("edited " + (edited.size() <= 3 ? joinList(edited) : plural(edited.size(), "file", "files")));
   if (commands) parts.push_back("ran " + plural(commands, "command", "commands"));
+  if (tasks) parts.push_back("ran " + plural(tasks, "sub-agent", "sub-agents"));
   if (other) parts.push_back("used " + plural(other, "other tool", "other tools"));
   if (todos) parts.push_back("updated the todo list");
 

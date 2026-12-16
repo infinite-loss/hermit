@@ -502,7 +502,7 @@ TEST(mcp_manager_registers_tools_and_applies_permissions) {
     Tool* tool = registry.find("my_server_search");  // sanitised, prefixed name
     CHECK(tool != nullptr);
     CHECK(registry.find("my_server_bad_tool_") != nullptr);
-    CHECK_EQ(registry.specs(Ruleset::defaults()).size(), std::size_t(11));
+    CHECK_EQ(registry.specs(Ruleset::defaults()).size(), std::size_t(12));
     if (tool) {
       CHECK(tool->description().find("MCP server: my.server") != std::string::npos);
       CHECK_EQ(tool->parameters()["properties"]["query"]["type"].asString(), std::string("string"));
@@ -518,13 +518,13 @@ TEST(mcp_manager_registers_tools_and_applies_permissions) {
       CHECK(prompter.asked[0].detail.find("dogs") != std::string::npos);
       Ruleset denied = Ruleset::defaults();
       denied.append(Ruleset::fromJson(Json::parse(R"({"my_server_*": "deny"})")));
-      CHECK_EQ(registry.specs(denied).size(), std::size_t(9));  // hidden from the model
+      CHECK_EQ(registry.specs(denied).size(), std::size_t(10));  // hidden from the model
     }
     manager.stop();
     CHECK(registry.find("my_server_search") == nullptr);
     CHECK(manager.statuses().empty());
   }
-  CHECK_EQ(registry.all().size(), std::size_t(9));
+  CHECK_EQ(registry.all().size(), std::size_t(10));
   CHECK_EQ(McpManager::exposedName("a b", std::string(100, 'x')).size(), std::size_t(64));
 }
 

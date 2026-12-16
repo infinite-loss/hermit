@@ -102,7 +102,7 @@ TEST(agent_answers_without_tools) {
   const ChatRequest& req = f.llm.requests.at(0);
   CHECK(req.messages.at(0).role == Role::System);
   CHECK_EQ(req.messages.at(0).content, std::string("SYSTEM"));
-  CHECK_EQ(req.tools.size(), std::size_t(9));
+  CHECK_EQ(req.tools.size(), std::size_t(10));
 }
 
 TEST(agent_recovers_when_a_response_hits_the_output_limit) {
@@ -153,6 +153,95 @@ TEST(agent_runs_tools_and_feeds_results_back) {
   CHECK(checkpoints >= 5);
   // The third request carries the whole history.
   CHECK_EQ(f.llm.requests.at(2).messages.size(), std::size_t(6));
+}
+
+TEST(task_tool_runs_a_sub_agent_in_a_fresh_context) {
+  AgentFixture f;
+  fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
+  f.todos.set({{"mine", "pending"}});
+  f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Find the note","prompt":"Read note.txt and report it."})", "t1"));
+  f.llm.script.push_back(test::FakeLlm::call("read", R"({"filePath":"note.txt"})", "s1"));
+  f.llm.script.push_back(test::FakeLlm::call("todowrite", R"({"todos":[{"content":"sub","status":"pending"}]})", "s2"));
+  f.llm.script.push_back(test::FakeLlm::text("The note says: remember the milk"));
+  f.llm.script.push_back(test::FakeLlm::text("Done."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+
+  // The sub-agent starts from its prompt alone, with a role and without the task tool.
+  const ChatRequest& first = f.llm.requests.at(1);
+  CHECK_EQ(first.messages.size(), std::size_t(2));
+  CHECK(first.messages[0].content.find("SYSTEM") == 0);
+  CHECK(first.messages[0].content.find("SUB-AGENT") != std::string::npos);
+  CHECK_EQ(first.messages[1].content, std::string("Read note.txt and report it."));
+  auto offers = [](const ChatRequest& r, const char* name) {
+    return std::any_of(r.tools.begin(), r.tools.end(), [&](const ToolSpec& t) { return t.name == name; });
+  };
+  CHECK(offers(f.llm.requests.at(0), "task"));
+  CHECK(!offers(first, "task"));
+  CHECK(offers(first, "read"));
+
+  // Only the report reaches the parent conversation: user, call, result, answer.
+  CHECK_EQ(f.session.messages.size(), std::size_t(4));
+  CHECK_EQ(f.session.messages[2].content, std::string("The note says: remember the milk"));
+  CHECK_EQ(f.session.messages[2].meta["title"].asString(), std::string("Find the note · 2 tool calls"));
+  CHECK_EQ(f.llm.requests.at(4).messages.size(), std::size_t(4));  // system + the three above
+  // Its tool calls are shown, its text is not, and the user's todo list is untouched.
+  CHECK_EQ(f.rec.started.size(), std::size_t(3));
+  CHECK_EQ(f.rec.started.at(0), std::string("task:Find the note"));
+  CHECK_EQ(f.rec.started.at(1), std::string("read:note.txt"));
+  CHECK_EQ(f.rec.ended.back(), std::string("task"));
+  CHECK_EQ(f.rec.text, std::string("Done."));
+  CHECK_EQ(f.todos.get().at(0).content, std::string("mine"));
+}
+
+TEST(task_tool_reports_sub_agent_failures_and_respects_permissions) {
+  {
+    AgentFixture f;
+    f.options.maxSteps = 2;
+    f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Loop","prompt":"Look around."})", "t1"));
+    f.llm.script.push_back(test::FakeLlm::call("list", R"({"path":"."})", "s1"));
+    f.llm.script.push_back(test::FakeLlm::call("glob", R"({"pattern":"*"})", "s2"));
+    f.llm.script.push_back(test::FakeLlm::text("It did not finish."));
+    CHECK(f.run().status == AgentOutcome::Status::Completed);
+    CHECK(f.session.messages.at(2).meta["error"].asBool());
+    CHECK(f.session.messages[2].content.find("did not finish: stopped after 2 steps") != std::string::npos);
+  }
+  {
+    AgentFixture f;  // the prompter rejects
+    Ruleset rules = Ruleset::defaults();
+    rules.append(Ruleset::fromJson(Json::parse(R"({"task": "ask"})")));
+    f.perms.setRules(rules);
+    f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Nope","prompt":"Do it."})", "t1"));
+    f.llm.script.push_back(test::FakeLlm::text("Fine, I will do it myself."));
+    CHECK(f.run().status == AgentOutcome::Status::Completed);
+    CHECK_EQ(f.prompter.asked.size(), std::size_t(1));
+    CHECK_EQ(f.llm.requests.size(), std::size_t(2));  // no sub-agent ran
+    CHECK(f.session.messages.at(2).meta["error"].asBool());
+  }
+  {
+    AgentFixture f;
+    Ruleset rules = Ruleset::defaults();
+    rules.append(Ruleset::fromJson(Json::parse(R"({"task": "deny"})")));
+    f.perms.setRules(rules);
+    f.llm.script.push_back(test::FakeLlm::text("ok"));
+    f.run();
+    for (const auto& t : f.llm.requests.at(0).tools) CHECK(t.name != "task");
+  }
+}
+
+TEST(task_tool_cancellation_ends_the_run_with_valid_history) {
+  AgentFixture f;
+  CancelToken cancel;
+  f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Slow","prompt":"Look around."})", "t1"));
+  f.llm.script.push_back(test::FakeLlm::call("list", R"({"path":"."})", "s1"));
+  f.rec.onStart = [&](const ToolCall& call) {
+    if (call.name == "list") cancel.cancel();
+  };
+  AgentOutcome out = f.run(cancel);
+  CHECK(out.status == AgentOutcome::Status::Cancelled);
+  CHECK_EQ(f.session.messages.size(), std::size_t(3));
+  CHECK(f.session.messages.back().role == Role::Tool);
+  CHECK_EQ(f.session.messages.back().toolCallId, std::string("t1"));
 }
 
 TEST(agent_reports_bad_tool_calls_to_the_model_instead_of_failing) {

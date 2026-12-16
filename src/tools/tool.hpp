@@ -31,12 +31,29 @@ class TodoList {
   std::vector<TodoItem> items_;
 };
 
+struct SubagentResult {
+  bool ok = true;
+  std::string text;   // the sub-agent's final answer (possibly partial when !ok)
+  std::string error;  // why it stopped early
+  int toolCalls = 0;
+};
+
+// Starts a nested agent run with a fresh conversation (the task tool). The
+// agent loop provides one to the tools it executes.
+class SubagentRunner {
+ public:
+  virtual ~SubagentRunner() = default;
+  // Blocks until the sub-agent is done; throws CancelledError when interrupted.
+  virtual SubagentResult run(const std::string& prompt) = 0;
+};
+
 struct ToolContext {
   fs::path root;  // project directory; relative paths resolve against it
   PermissionService* permissions = nullptr;
   TodoList* todos = nullptr;
   CommandRunner* runner = nullptr;  // where bash runs; nullptr: on the host
   bool vision = false;               // the model accepts images
+  SubagentRunner* subagents = nullptr;  // nullptr: sub-agents are not available
   CancelToken cancel;
 };
 
@@ -124,6 +141,10 @@ std::unique_ptr<Tool> makeGrepTool();
 std::unique_ptr<Tool> makeListTool();
 std::unique_ptr<Tool> makeTodoWriteTool();
 std::unique_ptr<Tool> makeTodoReadTool();
+std::unique_ptr<Tool> makeTaskTool();
+
+// Name of the tool that launches sub-agents; sub-agents do not get it themselves.
+inline constexpr const char* kTaskToolName = "task";
 
 // Directories never descended into by search tools.
 bool isIgnoredDir(std::string_view name);

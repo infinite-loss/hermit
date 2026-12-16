@@ -36,7 +36,7 @@ struct Fixture {
 
 TEST(registry_exposes_builtin_tools_with_schemas) {
   ToolRegistry r = ToolRegistry::withBuiltins();
-  for (const char* name : {"read", "write", "edit", "bash", "glob", "grep", "list", "todowrite", "todoread"}) {
+  for (const char* name : {"read", "write", "edit", "bash", "glob", "grep", "list", "todowrite", "todoread", "task"}) {
     Tool* t = r.find(name);
     CHECK(t != nullptr);
     if (!t) continue;
@@ -45,11 +45,11 @@ TEST(registry_exposes_builtin_tools_with_schemas) {
     CHECK(t->parameters()["properties"].isObject());
   }
   CHECK(r.find("webfetch") == nullptr);  // no network tools by design
-  CHECK_EQ(r.specs(Ruleset::defaults()).size(), std::size_t(9));
+  CHECK_EQ(r.specs(Ruleset::defaults()).size(), std::size_t(10));
   Ruleset plan = Ruleset::defaults();
   plan.append(Ruleset::fromJson(Json::parse(R"({"edit": "deny"})")));
   auto specs = plan.rules().empty() ? std::vector<ToolSpec>{} : r.specs(plan);
-  CHECK_EQ(specs.size(), std::size_t(7));  // write + edit hidden
+  CHECK_EQ(specs.size(), std::size_t(8));  // write + edit hidden
 }
 
 TEST(read_tool_numbers_lines_and_pages) {

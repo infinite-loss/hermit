@@ -133,6 +133,7 @@ ToolRegistry roleTools(const ToolRegistry& all, bool readOnly) {
   ToolRegistry r;
   for (Tool* t : all.all()) {
     if (readOnly && std::find(kReadOnly.begin(), kReadOnly.end(), t->name()) == kReadOnly.end()) continue;
+    if (t->name() == kTaskToolName) continue;  // the pipeline delegates, its roles do not
     r.add(std::make_unique<ForwardingTool>(*t));
   }
   return r;
