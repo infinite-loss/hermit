@@ -35,8 +35,12 @@ class OpenAiClient : public LlmClient {
   Json buildBody(const ChatRequest& request) const;
   // reasoningField: where an assistant message's reasoning goes ("" = dropped).
   static Json messageToWire(const Message& message, const std::string& reasoningField = {});
-  static Json messagesToWire(const std::vector<Message>& messages, const std::string& reasoningField = {});
-  static void appendImageParts(Json& parts, const std::vector<ImagePart>& images);
+  // At most `maxImages` images are sent (0: no limit): the newest ones. Older
+  // ones are replaced by a note, a batch at a time so the prompt prefix (and
+  // with it the endpoint's cache) changes rarely.
+  static Json messagesToWire(const std::vector<Message>& messages, const std::string& reasoningField = {}, int maxImages = 0);
+  // Images whose index (`next`, counted across the conversation) is below `firstKept` become a note.
+  static void appendImageParts(Json& parts, const std::vector<ImagePart>& images, std::size_t& next, std::size_t firstKept);
   static std::string errorMessage(int status, std::string_view body);
 
  private:

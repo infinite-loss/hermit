@@ -88,6 +88,7 @@ programs, or make hermit contact other servers.
       "timeoutSeconds": 600,                    // max silence while waiting for the model
       "includeUsage": true,                     // send stream_options.include_usage
       "reasoningField": "reasoning_content",    // field that sends earlier reasoning back ("" = don't)
+      "maxImages": 8,                           // images per request; older ones become a note (0 = no limit)
       "options": { "temperature": 0.2 }         // merged into every request body
     }
   },
@@ -288,7 +289,9 @@ Mark a model with `"vision": true` (under `provider.<id>.models.<model>`) and he
 Images are sent as `image_url` data URLs. Because the OpenAI API only allows text in tool results, images from
 tools are sent in a user message right after the tool results. Models without `"vision": true` never receive
 images: mentions of image files are skipped and `read` explains that the model is not configured for them.
-Images stay in the session history and are re-sent with every request, like any other message.
+Images stay in the session history and are re-sent with every request, but only the newest `maxImages` of them
+(provider setting, default 8, the usual endpoint limit): older ones are replaced by a note that tells the model
+to read the file again if it still needs it.
 
 ### Sub-agents
 

@@ -167,27 +167,33 @@ Json OpenAiClient::messageToWire(const Message& m, const std::string& reasoningF
       j.set("content", m.content);
       break;
     default:
-      if (m.images.empty()) {
-        j.set("content", m.content);
-      } else {
-        Json parts = Json::array();
-        if (!m.content.empty()) parts.push(Json::object().set("type", "text").set("text", m.content));
-        appendImageParts(parts, m.images);
-        j.set("content", std::move(parts));
-      }
+      j.set("content", m.content);  // images are added by messagesToWire
   }
   return j;
 }
 
-void OpenAiClient::appendImageParts(Json& parts, const std::vector<ImagePart>& images) {
+void OpenAiClient::appendImageParts(Json& parts, const std::vector<ImagePart>& images, std::size_t& next,
+                                    std::size_t firstKept) {
   for (const auto& im : images) {
+    if (next++ < firstKept) {
+      parts.push(Json::object().set("type", "text").set(
+          "text", "[image" + (im.label.empty() ? std::string() : ": " + im.label) +
+                      " - no longer shown; only the most recent images are kept. Read the file again if you need it.]"));
+      continue;
+    }
     if (!im.label.empty()) parts.push(Json::object().set("type", "text").set("text", "[image: " + im.label + "]"));
     parts.push(Json::object().set("type", "image_url").set(
         "image_url", Json::object().set("url", "data:" + im.mimeType + ";base64," + im.data)));
   }
 }
 
-Json OpenAiClient::messagesToWire(const std::vector<Message>& messages, const std::string& reasoningField) {
+Json OpenAiClient::messagesToWire(const std::vector<Message>& messages, const std::string& reasoningField, int maxImages) {
+  std::size_t total = 0, next = 0, firstKept = 0;
+  for (const auto& m : messages) total += m.images.size();
+  if (maxImages > 0 && total > static_cast<std::size_t>(maxImages)) {
+    const std::size_t batch = std::max<std::size_t>(1, static_cast<std::size_t>(maxImages) / 2);
+    firstKept = (total - static_cast<std::size_t>(maxImages) + batch - 1) / batch * batch;
+  }
   // The OpenAI API only allows text in tool results, so images returned by
   // tools follow the batch of tool results as one user message.
   Json out = Json::array();
@@ -196,14 +202,22 @@ Json OpenAiClient::messagesToWire(const std::vector<Message>& messages, const st
     if (pending.empty()) return;
     Json parts = Json::array();
     parts.push(Json::object().set("type", "text").set("text", "Images returned by the tool calls above:"));
-    appendImageParts(parts, pending);
+    appendImageParts(parts, pending, next, firstKept);
     out.push(Json::object().set("role", "user").set("content", std::move(parts)));
     pending.clear();
   };
   for (const auto& m : messages) {
     if (m.role != Role::Tool) flush();
-    out.push(messageToWire(m, reasoningField));
-    if (m.role == Role::Tool) pending.insert(pending.end(), m.images.begin(), m.images.end());
+    Json wire = messageToWire(m, reasoningField);
+    if (m.role == Role::Tool) {
+      pending.insert(pending.end(), m.images.begin(), m.images.end());
+    } else if (m.role == Role::User && !m.images.empty()) {
+      Json parts = Json::array();
+      if (!m.content.empty()) parts.push(Json::object().set("type", "text").set("text", m.content));
+      appendImageParts(parts, m.images, next, firstKept);
+      wire.set("content", std::move(parts));
+    }
+    out.push(std::move(wire));
   }
   flush();
   return out;
@@ -212,7 +226,7 @@ Json OpenAiClient::messagesToWire(const std::vector<Message>& messages, const st
 Json OpenAiClient::buildBody(const ChatRequest& request) const {
   Json body = provider_.options.isObject() ? provider_.options : Json::object();
   body.set("model", request.model);
-  body.set("messages", messagesToWire(request.messages, provider_.reasoningField));
+  body.set("messages", messagesToWire(request.messages, provider_.reasoningField, provider_.maxImages));
   body.set("stream", true);
   if (provider_.includeUsage) body.set("stream_options", Json::object().set("include_usage", true));
   if (!request.tools.empty()) {

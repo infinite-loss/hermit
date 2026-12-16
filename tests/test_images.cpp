@@ -60,6 +60,30 @@ TEST(images_wire_format_and_persistence) {
   CHECK_EQ(tail.size(), std::size_t(3));
   CHECK(OpenAiClient::messagesToWire({next}).at(0)["content"].isString());
 
+  // Only the newest images are sent; older ones go in batches and leave a note.
+  std::vector<Message> many;
+  for (int i = 0; i < 9; ++i) {
+    Message m = user;
+    m.images[0].label = "shot" + std::to_string(i) + ".png";
+    many.push_back(m);
+  }
+  auto sent = [&](const Json& w) {
+    std::string kept;
+    for (std::size_t i = 0; i < w.size(); ++i) kept += w.at(i)["content"].dump().find("image_url") != std::string::npos ? '1' : '0';
+    return kept;
+  };
+  CHECK_EQ(sent(OpenAiClient::messagesToWire(many)), std::string("111111111"));
+  many.pop_back();
+  CHECK_EQ(sent(OpenAiClient::messagesToWire(many, {}, 8)), std::string("11111111"));
+  many.push_back(user);
+  const Json limited = OpenAiClient::messagesToWire(many, {}, 8);
+  CHECK_EQ(sent(limited), std::string("000011111"));
+  CHECK(limited.at(0)["content"].dump().find("shot0.png - no longer shown") != std::string::npos);
+  for (int i = 0; i < 3; ++i) many.push_back(user);
+  CHECK_EQ(sent(OpenAiClient::messagesToWire(many, {}, 8)), std::string("000011111111"));  // same prefix
+  many.push_back(user);
+  CHECK_EQ(sent(OpenAiClient::messagesToWire(many, {}, 8)), std::string("0000000011111"));
+
   const Message back = Message::fromJson(t1.toJson());
   CHECK(back.images == t1.images);
   CHECK(Message::fromJson(next.toJson()).images.empty());

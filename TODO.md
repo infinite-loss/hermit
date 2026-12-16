@@ -37,6 +37,4 @@ To do:
 
 ## Housekeeping
 
-- [ ] Images stay in session history and are re-sent every request; consider dropping old images from
-      requests after N turns.
 - [ ] Clean up sandbox containers left by crashes on startup (they are labelled `org.hermit.pid`).

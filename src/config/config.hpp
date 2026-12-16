@@ -35,6 +35,10 @@ struct ProviderConfig {
   // assistant messages ("" = do not send it). Chat templates of reasoning models
   // render it, so the model keeps its train of thought across tool calls.
   std::string reasoningField = "reasoning_content";
+  // Most images sent in one request; older ones are replaced by a note.
+  // Endpoints reject requests with more than they allow (vLLM:
+  // --limit-mm-per-prompt). 0 = no limit.
+  int maxImages = 8;
   Json options;              // extra fields merged into every request body
 
   const ModelConfig* findModel(std::string_view id) const;

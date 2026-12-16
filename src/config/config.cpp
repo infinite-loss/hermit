@@ -134,6 +134,7 @@ Config ConfigLoader::fromJson(const Json& json) {
     pc.timeoutSeconds = static_cast<int>(std::clamp<std::int64_t>(p["timeoutSeconds"].asInt(600), 1, 86400));
     pc.includeUsage = p["includeUsage"].asBool(true);
     if (p.contains("reasoningField")) pc.reasoningField = p["reasoningField"].asString();
+    pc.maxImages = static_cast<int>(std::clamp<std::int64_t>(p["maxImages"].asInt(8), 0, 10000));
     pc.options = p["options"];
     for (const auto& [modelId, m] : p["models"].members()) {
       ModelConfig mc;
