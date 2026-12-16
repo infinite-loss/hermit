@@ -104,7 +104,9 @@ def run_one(args, task, mode, rep, out_dir):
     data_home = run_dir / "data"
     config = {
         "model": f"eval/{args.model}",
-        "provider": {"eval": {"baseUrl": args.base_url, "timeoutSeconds": 900, **MODES[mode].get("provider", {})}},
+        "provider": {"eval": {"baseUrl": args.base_url, "timeoutSeconds": 900,
+                              "models": {args.model: {"vision": not args.no_vision}},
+                              **MODES[mode].get("provider", {})}},
         "sandbox": {"enabled": True, "image": args.image, "env": {"PYTHONDONTWRITEBYTECODE": "1"}},
         "maxSteps": args.max_steps,
         "orchestrate": MODES[mode]["orchestrate"],
@@ -183,6 +185,7 @@ def main():
     ap.add_argument("--image", default="hermit-sandbox:latest")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per run")
     ap.add_argument("--max-steps", type=int, default=500)
+    ap.add_argument("--no-vision", action="store_true", help="do not send images to the model (the read tool refuses them)")
     ap.add_argument("--out", default="", help="directory for run artefacts (default: a temp dir)")
     ap.add_argument("--keep", action="store_true", help="keep the repositories of passing runs too")
     args = ap.parse_args()

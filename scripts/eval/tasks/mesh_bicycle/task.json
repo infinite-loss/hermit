@@ -1,0 +1,2 @@
+{"prompt": "Write gen_bicycle.py: a procedural generator that writes bicycle.obj, a 3D model of a bicycle that looks real. README.md has the full requirements (coordinate system, sizes, named part groups, mesh quality). Render your result with tools/render.py and look at the image; iterate until the bicycle looks convincing and meets every requirement.",
+ "check": "python3 hidden_check_bicycle.py"}
