@@ -64,7 +64,7 @@ programs, or make hermit contact other servers.
   "model": "local/qwen2.5-coder:14b",          // provider/model
   "theme": "hermit",                            // hermit, tokyonight, gruvbox, catppuccin, nord, paper
   "mouse": true,                                // wheel scrolling (hold shift to select text)
-  "maxSteps": 100,                              // tool round-trips per prompt
+  "maxSteps": 500,                              // tool round-trips per prompt
   "instructions": ["docs/CONVENTIONS.md"],      // extra rule files, in addition to AGENTS.md
 
   "provider": {

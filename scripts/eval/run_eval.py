@@ -182,7 +182,7 @@ def main():
     ap.add_argument("--model", default="inkling-mini")
     ap.add_argument("--image", default="hermit-sandbox:latest")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per run")
-    ap.add_argument("--max-steps", type=int, default=100)
+    ap.add_argument("--max-steps", type=int, default=500)
     ap.add_argument("--out", default="", help="directory for run artefacts (default: a temp dir)")
     ap.add_argument("--keep", action="store_true", help="keep the repositories of passing runs too")
     args = ap.parse_args()

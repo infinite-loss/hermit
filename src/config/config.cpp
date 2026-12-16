@@ -107,7 +107,7 @@ Config ConfigLoader::fromJson(const Json& json) {
   cfg.model = json["model"].asString();
   cfg.theme = json["theme"].stringOr("hermit");
   cfg.mouse = json["mouse"].asBool(true);
-  cfg.maxSteps = static_cast<int>(std::clamp<std::int64_t>(json["maxSteps"].asInt(100), 1, 10000));
+  cfg.maxSteps = static_cast<int>(std::clamp<std::int64_t>(json["maxSteps"].asInt(500), 1, 10000));
   cfg.permission = json["permission"];
   Ruleset::fromJson(cfg.permission);  // validate early
   for (const auto& item : json["instructions"].items())

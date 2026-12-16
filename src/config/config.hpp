@@ -76,7 +76,7 @@ struct Config {
   std::string model;  // "provider/model"
   std::string theme = "hermit";
   bool mouse = true;
-  int maxSteps = 100;
+  int maxSteps = 500;
   Json permission;
   std::vector<std::string> instructions;  // extra rule files
   std::vector<ProviderConfig> providers;
