@@ -16,6 +16,22 @@ const char* kLengthNudge =
     "next concrete step and take it now with a tool call (write or edit a file in parts, run a command), then "
     "continue step by step.";
 
+// How often in a row a response that looks like a tool call the endpoint failed
+// to deliver is answered with the list of tools before it is taken as it is.
+constexpr int kMaxLostCallRecoveries = 2;
+
+// A response without tool calls that is not a message either. Endpoints parse
+// the model's tool calls and some drop a call they cannot place (SGLang: a tool
+// name that was not offered; malformed JSON), leaving nothing or the tail of
+// its JSON as text.
+bool looksLikeLostToolCall(const Message& m) {
+  const std::string text = str::trim(m.content);
+  if (text.empty()) return true;
+  if (text.find("<tool_call>") != std::string::npos || text.find("</tool_call>") != std::string::npos) return true;
+  if (text.size() < 2 || text.compare(text.size() - 2, 2, "}}") != 0 || text.find("```") != std::string::npos) return false;
+  return text[0] == '"' || text[0] == '{' || text.rfind("arguments\"", 0) == 0 || text.rfind("name\"", 0) == 0;
+}
+
 const char* kSubagentRole =
     "You are a SUB-AGENT. Another agent delegated the task in the next message to you; it sees only your final "
     "message, not your tool calls or anything else you write, and you cannot ask it or the user questions.\n"
@@ -167,6 +183,7 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
   std::string lastSignature;
   int repeats = 0;
   int lengthRecoveries = 0;
+  int lostCallRecoveries = 0;
 
   for (int step = 0; step < options.maxSteps; ++step) {
     if (cancel.cancelled()) {
@@ -198,6 +215,32 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
       session.lastUsage = result.usage;
       listener.onUsage(result.usage);
     }
+    // A tool call that got lost on the way: tell the model what it can call
+    // instead of ending the run on an empty or garbled message.
+    if (result.message.toolCalls.empty() && !request.tools.empty() && result.finishReason != "length" &&
+        lostCallRecoveries < kMaxLostCallRecoveries && !cancel.cancelled() && looksLikeLostToolCall(result.message)) {
+      ++lostCallRecoveries;
+      if (!result.message.content.empty() || !result.message.reasoning.empty()) {
+        session.messages.push_back(result.message);
+        listener.onAssistantMessage(result.message);
+      }
+      std::string names;
+      for (const auto& spec : request.tools) names += (names.empty() ? "" : ", ") + spec.name;
+      Message nudge;
+      nudge.role = Role::User;
+      nudge.content = "[hermit] Your previous response reached me without a tool call and without a message. If you "
+                      "called a tool, the call was dropped: either the tool does not exist here or its arguments were "
+                      "not one valid JSON object. The tools you can call are: " + names + ". Call one of them, or "
+                      "reply with your message as plain text.";
+      const std::string notice = "The response had no usable tool call or message; told the model which tools it has (" +
+                                 std::to_string(lostCallRecoveries) + "/" + std::to_string(kMaxLostCallRecoveries) + ")";
+      nudge.meta = Json::object().set("notice", notice);
+      session.messages.push_back(std::move(nudge));
+      listener.onNotice(notice);
+      checkpoint();
+      continue;
+    }
+    if (!result.message.toolCalls.empty()) lostCallRecoveries = 0;
     if (result.message.content.empty() && result.message.toolCalls.empty() && result.message.reasoning.empty()) {
       outcome.status = AgentOutcome::Status::Failed;
       outcome.error = "the model returned an empty response" +

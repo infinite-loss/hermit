@@ -131,6 +131,39 @@ TEST(agent_recovers_when_a_response_hits_the_output_limit) {
   CHECK_EQ(g.llm.requests.size(), std::size_t(3));
 }
 
+TEST(agent_recovers_when_the_endpoint_drops_a_tool_call) {
+  // What SGLang streams when the model calls a tool that was not offered.
+  AgentFixture f;
+  f.llm.script.push_back(test::FakeLlm::text("arguments\": {\"command\": \"git status\", \"workdir\": \"/x\"}}\n"));
+  f.llm.script.push_back(test::FakeLlm::text(""));
+  f.llm.script.push_back(test::FakeLlm::text("There are no changes."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // user, fragment, nudge, nudge (the empty response is not kept), answer
+  CHECK_EQ(f.session.messages.size(), std::size_t(5));
+  CHECK(f.session.messages[2].role == Role::User);
+  CHECK(f.session.messages[2].content.find("read, ") != std::string::npos);
+  CHECK(f.session.messages[2].meta["notice"].isString());
+  CHECK(f.session.messages[3].role == Role::User);
+  CHECK_EQ(f.session.messages[4].content, std::string("There are no changes."));
+
+  // It gives up after two in a row and keeps the old behaviour.
+  AgentFixture g;
+  for (int i = 0; i < 3; ++i) g.llm.script.push_back(test::FakeLlm::text(""));
+  out = g.run();
+  CHECK(out.status == AgentOutcome::Status::Failed);
+  CHECK(out.error.find("empty response") != std::string::npos);
+  CHECK_EQ(g.llm.requests.size(), std::size_t(3));
+
+  // Ordinary answers are left alone, also when they end in braces.
+  for (const char* answer : {"Done.", "Use `f({{1, 2}})`.\n```cpp\nstd::map<int, int> m{{1, 2}};\n```", "The config is {\"a\": {\"b\": 1}} now."}) {
+    AgentFixture h;
+    h.llm.script.push_back(test::FakeLlm::text(answer));
+    CHECK(h.run().status == AgentOutcome::Status::Completed);
+    CHECK_EQ(h.llm.requests.size(), std::size_t(1));
+  }
+}
+
 TEST(agent_runs_tools_and_feeds_results_back) {
   AgentFixture f;
   fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
