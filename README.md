@@ -341,7 +341,10 @@ tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls
   private CA. `tls.verify: false` exists for lab setups and is off unless you set it.
 - The `User-Agent` is the fixed string `hermit`. Requests contain your messages, the system prompt
   (working directory path, OS name, date, your AGENTS.md) and the tool schemas; nothing else.
-- Sessions (`~/.local/share/hermit/sessions`, 0700/0600), saved endpoints and UI state stay on disk locally.
+- Saved endpoints and UI state stay on disk locally.
+- Sessions are stored as plaintext JSON (not encrypted) in `~/.local/share/hermit/sessions/` or
+  `$XDG_DATA_HOME/hermit/sessions/`. The directory and files use modes `0700`/`0600`, but they can contain
+  prompts, responses, tool output, and images; protect sensitive conversations accordingly, including backups.
 - Text from models, files and commands is stripped of terminal escape sequences before it is drawn.
 - Files are written atomically (temp file + rename), commands run in their own process group with a timeout
   and bounded output, and are killed when you interrupt.
