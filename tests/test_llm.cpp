@@ -53,6 +53,19 @@ TEST(accumulator_merges_text_reasoning_and_tool_calls) {
   CHECK_EQ(r.usage.totalTokens, std::int64_t(15));
 }
 
+TEST(accumulator_reports_reasoning_before_text_of_the_same_delta) {
+  struct Order : Collect {
+    std::string order;
+    void onTextDelta(std::string_view t) override { order += "T:" + std::string(t) + ";"; }
+    void onReasoningDelta(std::string_view t) override { order += "R:" + std::string(t) + ";"; }
+  } c;
+  StreamAccumulator acc(c);
+  acc.onChunk(Json::parse(R"({"choices":[{"delta":{"reasoning":"Respond"}}]})"));
+  acc.onChunk(Json::parse(R"({"choices":[{"delta":{"content":"Hi","reasoning":"."}}]})"));
+  acc.onChunk(Json::parse(R"({"choices":[{"delta":{"content":"!"}}]})"));
+  CHECK_EQ(c.order, std::string("R:Respond;R:.;T:Hi;T:!;"));
+}
+
 TEST(accumulator_accepts_object_arguments_and_reports_errors) {
   Collect c;
   StreamAccumulator acc(c);

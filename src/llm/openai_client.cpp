@@ -59,11 +59,8 @@ Message Message::fromJson(const Json& j) {
 // ---------------------------------------------------------------- accumulator
 
 void StreamAccumulator::applyMessage(const Json& delta) {
-  if (delta["content"].isString() && !delta["content"].asString().empty()) {
-    const auto& text = delta["content"].asString();
-    result_.message.content += text;
-    listener_.onTextDelta(text);
-  }
+  // A delta can hold both the end of the reasoning and the start of the answer
+  // (servers that emit several tokens at once); the reasoning comes first.
   for (const char* key : {"reasoning_content", "reasoning"}) {
     if (delta[key].isString() && !delta[key].asString().empty()) {
       const auto& text = delta[key].asString();
@@ -71,6 +68,11 @@ void StreamAccumulator::applyMessage(const Json& delta) {
       listener_.onReasoningDelta(text);
       break;
     }
+  }
+  if (delta["content"].isString() && !delta["content"].asString().empty()) {
+    const auto& text = delta["content"].asString();
+    result_.message.content += text;
+    listener_.onTextDelta(text);
   }
   std::int64_t position = 0;
   for (const auto& tc : delta["tool_calls"].items()) {
