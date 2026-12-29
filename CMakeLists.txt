@@ -24,6 +24,20 @@ file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/sandbox/dockerfile.h
      @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/sandbox/Dockerfile)
 
+# The page of `hermit remote` is embedded too: the binary serves it without any files next to it.
+set(HERMIT_WEB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/remote/web)
+file(READ ${HERMIT_WEB_DIR}/index.html HERMIT_WEB_INDEX_HTML)
+file(READ ${HERMIT_WEB_DIR}/login.html HERMIT_WEB_LOGIN_HTML)
+file(READ ${HERMIT_WEB_DIR}/app.js HERMIT_WEB_APP_JS)
+file(READ ${HERMIT_WEB_DIR}/style.css HERMIT_WEB_STYLE_CSS)
+file(READ ${HERMIT_WEB_DIR}/favicon.svg HERMIT_WEB_FAVICON_SVG)
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/remote/assets.hpp
+     CONTENT "#pragma once\nnamespace hermit::remote {\ninline constexpr const char* kWebIndexHtml = R\"HERMITWEB(@HERMIT_WEB_INDEX_HTML@)HERMITWEB\";\ninline constexpr const char* kWebLoginHtml = R\"HERMITWEB(@HERMIT_WEB_LOGIN_HTML@)HERMITWEB\";\ninline constexpr const char* kWebAppJs = R\"HERMITWEB(@HERMIT_WEB_APP_JS@)HERMITWEB\";\ninline constexpr const char* kWebStyleCss = R\"HERMITWEB(@HERMIT_WEB_STYLE_CSS@)HERMITWEB\";\ninline constexpr const char* kWebFaviconSvg = R\"HERMITWEB(@HERMIT_WEB_FAVICON_SVG@)HERMITWEB\";\n}\n"
+     @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${HERMIT_WEB_DIR}/index.html ${HERMIT_WEB_DIR}/login.html ${HERMIT_WEB_DIR}/app.js ${HERMIT_WEB_DIR}/style.css
+             ${HERMIT_WEB_DIR}/favicon.svg)
+
 add_library(hermit_core STATIC ${HERMIT_SOURCES})
 target_include_directories(hermit_core PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(hermit_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)

@@ -110,6 +110,7 @@ Json toolMeta(const ToolCall& call, const ToolResult& result) {
   meta.set("tool", call.name).set("title", result.title);
   if (result.isError) meta.set("error", true);
   if (!result.diff.empty()) meta.set("diff", utf8::truncate(result.diff, 200000));
+  for (const auto& [key, value] : result.meta.members()) meta.set(key, value);
   return meta;
 }
 

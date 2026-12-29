@@ -46,15 +46,18 @@ class Engine {
   // defaults < config < agent < model
   Ruleset rulesFor(const std::string& agentName, const ModelRef& model) const;
   std::string systemPrompt(const std::string& agentName) const;
+  // Text about the user interface in use, added to the system prompt ("" = the terminal).
+  void setInterfaceNote(std::string note) { interfaceNote_ = std::move(note); }
   // Appends the contents of @mentioned files to a prompt. Mentioned images
   // go to `images` when it is given (vision models), and are skipped otherwise.
   std::string expandMentions(const std::string& text, std::vector<ImagePart>* images = nullptr) const;
   // Whether the model is configured with "vision": true.
   bool supportsImages(const ModelRef& model) const;
 
-  // Appends the user message and runs the agent loop to completion.
+  // Appends the user message and runs the agent loop to completion. `attachments`
+  // are images that come with the message (dropped for models without vision).
   AgentOutcome run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
-                   AgentListener& listener, const CancelToken& cancel);
+                   AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments = {});
   // Replaces the history with a model-written summary.
   AgentOutcome compact(Session& session, const ModelRef& model, StreamListener& listener, const CancelToken& cancel);
   // Takes the provider by value semantics so it can run on a background thread.
@@ -77,6 +80,7 @@ class Engine {
   TodoList todos_;
   SessionStore sessions_;
   ClientFactory clientFactory_;
+  std::string interfaceNote_;
   bool mcpStarted_ = false;
   std::optional<bool> sandboxEnabled_, sandboxNetwork_;
   std::unique_ptr<ContainerSandbox> sandbox_;

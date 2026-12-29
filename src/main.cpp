@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 
 #include "app/engine.hpp"
+#include "remote/remote.hpp"
 #include "tui/app.hpp"
 
 using namespace hermit;
@@ -21,6 +23,7 @@ const char* kUsage = R"(hermit )" HERMIT_VERSION R"( - a private coding agent fo
 Usage:
   hermit [options]                 start the terminal UI
   hermit run [options] <prompt>    run one prompt without the UI, print the answer
+  hermit remote [options]          serve the web UI instead (remote control from a browser)
   hermit models                    list models of the configured endpoints
   hermit mcp                       connect the configured MCP servers and list their tools
   hermit sandbox build             build the default sandbox image (hermit-sandbox:latest)
@@ -35,6 +38,9 @@ Options:
       --yes                        (run) approve permission requests that would ask
       --sandbox / --no-sandbox     run commands in a container (overrides config "sandbox")
       --network / --no-network     give the sandbox network access (default: none)
+      --bind <address>             (remote) address to listen on (default: 0.0.0.0)
+      --port <port>                (remote) port to listen on (default: 9500)
+      --no-auth                    (remote) do not ask for the access token
   -v, --version                    print the version
   -h, --help                       show this help
 
@@ -109,6 +115,18 @@ ModelRef resolveModel(const Engine& engine, const std::string& requested, const 
     }
   }
   return ModelRef{};
+}
+
+int runRemote(Engine& engine, remote::RemoteOptions options) {
+  CancelToken stop;
+  g_cancel = &stop;
+  ::signal(SIGINT, onInterrupt);
+  ::signal(SIGTERM, onInterrupt);
+  ::signal(SIGPIPE, SIG_IGN);
+  remote::RemoteApp app(engine, std::move(options));
+  const int rc = app.serve(stop);
+  g_cancel = nullptr;
+  return rc;
 }
 
 int runHeadless(Engine& engine, const tui::AppOptions& options, bool approve) {
@@ -265,6 +283,7 @@ int main(int argc, char** argv) {
   tui::AppOptions options;
   std::string mode = "tui", cwd;
   bool approve = false;
+  remote::RemoteOptions remoteOptions;
   std::optional<bool> sandbox, network;
   std::vector<std::string> positional;
   for (int i = 1; i < argc; ++i) {
@@ -298,13 +317,26 @@ int main(int argc, char** argv) {
       sandbox = arg == "--sandbox";
     } else if (arg == "--network" || arg == "--no-network") {
       network = arg == "--network";
+    } else if (arg == "--bind") {
+      remoteOptions.bind = value("--bind");
+    } else if (arg == "--port") {
+      const std::string text = value("--port");
+      char* end = nullptr;
+      const long port = std::strtol(text.c_str(), &end, 10);
+      if (text.empty() || *end != '\0' || port < 1 || port > 65535) {
+        std::fprintf(stderr, "hermit: --port needs a number between 1 and 65535\n");
+        return 2;
+      }
+      remoteOptions.port = static_cast<int>(port);
+    } else if (arg == "--no-auth") {
+      remoteOptions.noAuth = true;
     } else if (arg == "--") {
       for (++i; i < argc; ++i) positional.emplace_back(argv[i]);
     } else if (arg.size() > 1 && arg[0] == '-') {
       std::fprintf(stderr, "hermit: unknown option %s (see --help)\n", arg.c_str());
       return 2;
-    } else if (positional.empty() && mode == "tui" && (arg == "run" || arg == "models" || arg == "mcp" || arg == "sandbox")) {
-      mode = arg;
+    } else if (positional.empty() && mode == "tui" && (arg == "run" || arg == "models" || arg == "mcp" || arg == "sandbox" || arg == "remote" || arg == "remote-control")) {
+      mode = arg == "remote-control" ? "remote" : arg;
     } else {
       positional.push_back(arg);
     }
@@ -338,6 +370,14 @@ int main(int argc, char** argv) {
       for (const auto& w : engine.config().warnings) std::fprintf(stderr, "hermit: warning: %s\n", w.c_str());
       printSandboxLine(engine);
       return runHeadless(engine, options, approve);
+    }
+    if (mode == "remote") {
+      remoteOptions.resumeSessionId = options.resumeSessionId;
+      remoteOptions.continueLast = options.continueLast;
+      remoteOptions.initialPrompt = options.initialPrompt;
+      remoteOptions.model = options.model;
+      remoteOptions.agent = options.agent;
+      return runRemote(engine, std::move(remoteOptions));
     }
     if (!tui::Terminal::interactive()) {
       std::fprintf(stderr, "hermit: the UI needs a terminal. Use `hermit run \"prompt\"` for non-interactive use.\n");

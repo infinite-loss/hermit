@@ -63,6 +63,7 @@ struct ToolResult {
   std::string title;  // short summary for the UI
   std::string diff;   // unified diff for file modifications (UI only)
   std::vector<ImagePart> images;  // sent to the model after the text (vision models only)
+  Json meta;                      // extra display data stored with the message (UI only)
 };
 
 class ToolError : public std::runtime_error {

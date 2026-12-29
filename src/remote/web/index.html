@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en" data-theme="hermit">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>hermit</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <button class="icon-btn" id="btn-sidebar" title="Sessions (ctrl+b)" aria-label="Sessions">☰</button>
+    <span class="brand">hermit</span>
+    <span class="crumb" id="project-path"></span>
+    <span class="crumb-sep">›</span>
+    <span class="session-title" id="session-title">New session</span>
+    <span class="spacer"></span>
+    <span class="badge" id="badge-sandbox" hidden></span>
+    <button class="chip-btn" id="btn-artifacts" hidden title="Artifacts the model has shown you"></button>
+    <span class="conn" id="conn" title="Connecting…"><i></i><span id="conn-text">connecting</span></span>
+  </header>
+
+  <aside class="sidebar" id="sidebar" aria-label="Sessions">
+    <div class="sidebar-head">
+      <span class="sidebar-title">sessions</span>
+      <button class="chip-btn" id="btn-new" title="Start a new session (/new)">+ new</button>
+    </div>
+    <div class="session-list" id="session-list"></div>
+    <div class="sidebar-foot" id="sidebar-foot"></div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main" id="main">
+    <div class="scroll" id="scroll">
+      <div class="column">
+        <section class="home" id="home">
+          <pre class="logo" aria-label="hermit">█ █ █▀▀ █▀█ █▀▄▀█ █ ▀█▀
+█▀█ ██▄ █▀▄ █ ▀ █ █  █ </pre>
+          <p class="home-sub" id="home-sub">remote control</p>
+          <div class="home-warn" id="home-warn" hidden></div>
+          <div class="hints">
+            <span><kbd>/</kbd> commands</span>
+            <span><kbd>@</kbd> files</span>
+            <span><kbd>tab</kbd> agents</span>
+            <span><kbd>ctrl+k</kbd> palette</span>
+            <span><kbd>paste</kbd> images</span>
+          </div>
+        </section>
+        <div class="transcript" id="transcript" aria-live="polite"></div>
+      </div>
+    </div>
+    <button class="jump" id="jump" hidden>↓ latest</button>
+
+    <div class="dock">
+      <div class="column">
+        <details class="todos" id="todos" hidden></details>
+        <div class="queue" id="queue" hidden></div>
+        <div class="permission" id="permission" hidden></div>
+        <div class="composer" id="composer">
+          <div class="popup" id="popup" hidden></div>
+          <div class="attachments" id="attachments" hidden></div>
+          <div class="input-row">
+            <span class="glyph" id="glyph">❯</span>
+            <textarea id="input" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off"
+                      placeholder="Ask hermit…  / for commands, @ for files" aria-label="Message"></textarea>
+          </div>
+          <div class="composer-bar">
+            <button class="seg seg-agent" id="btn-agent" title="Agent (tab to switch)"></button>
+            <button class="seg" id="btn-model" title="Model (/models)"></button>
+            <span class="run-status" id="run-status"></span>
+            <span class="spacer"></span>
+            <span class="usage" id="usage"></span>
+            <button class="seg" id="btn-attach" title="Attach an image (or paste / drop one)">+ image</button>
+            <input type="file" id="file-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+            <button class="seg seg-stop" id="btn-stop" hidden title="Interrupt (esc esc)">■ stop</button>
+            <button class="seg seg-send" id="btn-send" title="Send (enter)">send ↵</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <aside class="artifact-panel" id="artifact-panel" hidden aria-label="Artifacts">
+    <div class="resizer" id="resizer" title="Drag to resize"></div>
+    <div class="artifact-tabs" id="artifact-tabs"></div>
+    <div class="artifact-bar" id="artifact-bar"></div>
+    <div class="artifact-body" id="artifact-body"></div>
+  </aside>
+</div>
+
+<div class="dialog-layer" id="dialog-layer" hidden></div>
+<div class="lightbox" id="lightbox" hidden></div>
+<div class="drop-hint" id="drop-hint" hidden>drop images to attach</div>
+<div class="toasts" id="toasts" aria-live="assertive"></div>
+<script src="/app.js"></script>
+</body>
+</html>

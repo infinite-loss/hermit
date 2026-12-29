@@ -462,6 +462,34 @@ std::string base64Encode(std::string_view data) {
   return out;
 }
 
+std::optional<std::string> base64Decode(std::string_view data) {
+  auto value = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+  };
+  while (!data.empty() && data.back() == '=') data.remove_suffix(1);
+  if (data.size() % 4 == 1) return std::nullopt;
+  std::string out;
+  out.reserve(data.size() / 4 * 3 + 3);
+  unsigned acc = 0;
+  int bits = 0;
+  for (const char c : data) {
+    const int v = value(c);
+    if (v < 0) return std::nullopt;
+    acc = (acc << 6) | static_cast<unsigned>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<char>((acc >> bits) & 0xff));
+    }
+  }
+  return out;
+}
+
 std::string imageMimeType(const fs::path& path) {
   std::string ext = path.extension().string();
   for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));

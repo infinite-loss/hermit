@@ -17,6 +17,8 @@ class AgentListener : public StreamListener {
   virtual void onToolStart(const ToolCall& call, const std::string& summary) = 0;
   virtual void onToolEnd(const ToolCall& call, const ToolResult& result) = 0;
   virtual void onAssistantMessage(const Message& message) { (void)message; }
+  // The user's message as it was added to the session (mentions expanded, images attached).
+  virtual void onUserMessage(const Message& message) { (void)message; }
   virtual void onUsage(const Usage& usage) { (void)usage; }
   // Something the agent loop did on its own that the user should know about.
   virtual void onNotice(const std::string& text) { (void)text; }

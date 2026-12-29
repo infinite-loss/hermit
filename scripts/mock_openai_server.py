@@ -3,8 +3,8 @@
 
     python3 scripts/mock_openai_server.py --port 8089 [--cert cert.pem --key key.pem] [--require-key sk-test]
 
-Prompts containing the words "bash", "write", "edit", "outside", "slow" or "mcp" trigger
-matching tool calls / behaviours; anything else gets a markdown answer.
+Prompts containing the words "bash", "write", "edit", "outside", "slow", "mcp" or "artifact"
+trigger matching tool calls / behaviours; anything else gets a markdown answer.
 """
 import argparse, json, ssl, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +25,14 @@ int main() {
 ```
 
 > Nothing was modified.
+"""
+
+PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Counter</title>
+<style>body{margin:0;height:100vh;display:grid;place-items:center;background:#0d1117;color:#e6edf3;font:16px monospace}
+button{font:inherit;padding:8px 16px;border-radius:6px;border:1px solid #30363d;background:#21262d;color:inherit}</style></head>
+<body><button id="b">clicked 0 times</button>
+<script>let n=0;document.getElementById('b').onclick=e=>{e.target.textContent='clicked '+(++n)+' times'}</script></body></html>
 """
 
 
@@ -65,6 +73,10 @@ def respond(body):
             target = next((n for n in names if n.endswith("echo")), names[0])
             return tool_call(target, {"text": "hello from the model", "a": 2, "b": 3})
         return words("No MCP tools are available.")
+    if "artifact" in prompt:  # the tool only exists in `hermit remote`
+        if any(t["function"]["name"] == "artifact" for t in body.get("tools", [])):
+            return tool_call("artifact", {"title": "Counter", "type": "html", "content": PAGE})
+        return words("The artifact tool is only available in the web interface (hermit remote).")
     if "bash" in prompt:
         return tool_call("bash", {"command": "echo hello from bash && ls", "description": "List the project"})
     if "write" in prompt:

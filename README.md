@@ -9,6 +9,8 @@ A private coding agent for the terminal, in the spirit of opencode, written in C
   model / session / theme pickers, `@file` mentions, inline permission prompts.
 - Rule-based permissions (`allow` / `ask` / `deny`) globally, per agent and **per model**. Permissive by default.
 - Optional **sandbox**: model-run commands execute in a container with only the project mounted and no network.
+- **Remote control**: `hermit remote` serves the same agent as a web page on your network, with artifacts and
+  images the model can show you.
 - **orchestrate** agent: plan → implement → verify → review per step, enforced by hermit rather than the model,
   for getting reliable results out of smaller local models.
 - One third-party dependency: system OpenSSL (for `https://`). JSON, HTTP, SSE and the TUI are implemented here.
@@ -33,13 +35,15 @@ Start `hermit` in a project directory and type `/connect`: enter the base URL
 an optional API key and a name. Then pick a model with `/models`.
 
 No model at hand? `python3 scripts/mock_openai_server.py` starts a scripted fake endpoint on
-`http://127.0.0.1:8089/v1` (prompts containing "bash", "write", "edit", "outside" or "slow" trigger tool calls).
+`http://127.0.0.1:8089/v1` (prompts containing "bash", "write", "edit", "outside", "slow" or "artifact" trigger
+tool calls).
 
 ```sh
 hermit                        # terminal UI
 hermit -c                     # continue the latest session of this directory
 hermit run "explain main.cpp" # one prompt, no UI; answer on stdout, tool log on stderr
 hermit run --yes "..."        # ...and approve anything that would ask
+hermit remote                 # web UI on port 9500 instead of the terminal UI (see "Remote control")
 hermit models                 # list models of all endpoints
 hermit mcp                    # connect the MCP servers and list their tools
 hermit sandbox build          # build the default sandbox image
@@ -55,15 +59,16 @@ JSON with comments. Layers, later wins:
 3. `~/.config/hermit/hermit.json` (or the file named by `$HERMIT_CONFIG`)
 4. `./hermit.json` in the project
 
-A project file may change models, agents, permissions and theme, but its `provider` and `mcp` sections are
-**ignored** (with a warning): a cloned repository must not be able to redirect your prompts or keys, start
-programs, or make hermit contact other servers.
+A project file may change models, agents, permissions and theme, but its `provider`, `mcp` and `remote` sections
+are **ignored** (with a warning): a cloned repository must not be able to redirect your prompts or keys, start
+programs, make hermit contact other servers, or open the web interface to everyone.
 
 ```jsonc
 {
   "model": "local/qwen2.5-coder:14b",          // provider/model
   "theme": "hermit",                            // hermit, tokyonight, gruvbox, catppuccin, nord, paper
   "mouse": true,                                // wheel scrolling (hold shift to select text)
+  "remote": { "port": 9500 },                   // web UI, see "Remote control" (user config only)
   "maxSteps": 500,                              // tool round-trips per prompt
   "instructions": ["docs/CONVENTIONS.md"],      // extra rule files, in addition to AGENTS.md
 
@@ -121,12 +126,13 @@ defaults → `permission` → agent → model → "always" approvals of the sess
 
 | permission           | checked against                         | used by                 |
 |----------------------|-----------------------------------------|-------------------------|
-| `read`               | file path (relative and absolute)       | read                    |
+| `read`               | file path (relative and absolute)       | read, artifact (files it shows) |
 | `edit`               | file path                               | write, edit             |
 | `bash`               | each command of the command line        | bash                    |
 | `glob` `grep` `list` | search directory                        | glob, grep, list        |
 | `todo`               | —                                       | todowrite, todoread     |
 | `task`               | —                                       | task (sub-agents)       |
+| `artifact`           | —                                       | artifact (web interface only) |
 | `external_directory` | absolute path outside the project root  | all file tools, bash    |
 | `doom_loop`          | tool name                               | 3rd identical tool call |
 | `<server>_<tool>`    | —                                       | that MCP tool           |
@@ -222,6 +228,72 @@ mode (eigen3, spdlog, cxxopts, libuv, curl, openssl, cpp-httplib, yaml-cpp, nloh
 `PATH`. Build it once with `hermit sandbox build` (network is used for the build only). `hermit sandbox shell`
 opens an interactive shell in a container configured exactly like the agent's.
 
+### Remote control
+
+```sh
+hermit remote                           # serve the web UI on 0.0.0.0:9500 for the current project
+hermit remote -c --sandbox              # the usual options work: -c, -s, -m, --agent, -C, --sandbox, --network
+hermit remote --bind 127.0.0.1 --port 9600
+```
+
+Instead of the terminal UI, hermit starts a small web server and prints the addresses to open:
+
+```
+hermit 0.1.0 · remote control for ~/src/project
+  http://192.168.0.20:9500/?token=3f6c…
+  http://127.0.0.1:9500/?token=3f6c…
+```
+
+Open one in a browser, on this machine or another one on your network (a phone works). The page is the
+terminal UI rebuilt for the web: streaming markdown with highlighted code, activity folded into one line per turn,
+diffs, the todo list, inline permission prompts (`y` / `a` / `n`), sessions in a sidebar, the same slash commands,
+`@file` mentions, `tab` to switch agents, `esc esc` to interrupt, prompts queued while the agent works, and the
+six themes. `ctrl+k` opens the command palette. Every browser that is connected sees and drives the same
+session, so you can start something at your desk and approve its commands from the sofa. hermit keeps running
+when the page is closed; `ctrl+c` in the terminal stops it.
+
+**Artifacts.** In this mode the model gets one more tool, `artifact`, to show you things instead of describing
+them: an image, a web page, a markdown document, an SVG or a source file, either from a file in the project
+(`path`) or written on the spot (`content` + `type`). Artifacts open in a panel next to the conversation, keep
+their **versions** (the model replaces one by passing its `id`), and can be copied, downloaded or opened in a tab
+of their own. They are snapshots stored with the session (`~/.local/share/hermit/artifacts/<session>/`, mode
+0600) and removed when you delete the session. `"permission": { "artifact": "deny" }` takes the tool away.
+
+**Images.** Ask for a picture and you get one: a plot or render the model wrote to a file arrives as an image
+artifact, markdown images that point to project files (`![plot](out/plot.png)`) are shown inline, and images the
+model looked at with `read` appear as thumbnails. In the other direction, paste, drop or attach images to your
+prompt (for models marked `"vision": true`).
+
+**With the sandbox** nothing changes for you: hermit and its web server run on the host, the model's commands in
+the container. Because the project directory is the one place both sides share, a file can only be shown if it
+lies in the project; the model is told so when it tries `/tmp`.
+
+```jsonc
+"remote": {
+  "bind": "0.0.0.0",                   // "127.0.0.1" to stay on this machine
+  "port": 9500,
+  "auth": true,                        // false (or --no-auth): no token at all
+  "token": "{env:HERMIT_TOKEN}",       // default: generated once, kept in ~/.local/share/hermit/remote-token
+  "allowedHosts": ["box.lan"]          // only with auth off: DNS names the page may be opened under
+}
+```
+
+What you should know before opening it to a network:
+
+- Whoever can use the page can make the agent read and write files and run commands **as you**. That is why
+  every request needs the **access token**. The address hermit prints carries it once; the browser then keeps it
+  in an `HttpOnly`, `SameSite=Strict` cookie and the token disappears from the address bar. `/logout` forgets it.
+- It is **plain HTTP**. On a network you do not control, bind to `127.0.0.1` and reach it through an SSH tunnel
+  (`ssh -L 9500:127.0.0.1:9500 host`) or put a TLS reverse proxy in front.
+- `--no-auth` is for a trusted network or a tunnel. hermit then only answers requests addressed to an IP
+  address, `localhost`, this machine's host name or a name in `allowedHosts`, so that a web site cannot reach it
+  through a DNS name of its own (DNS rebinding). Requests from pages of other sites are refused either way.
+- Artifact pages are whatever the model wrote, so they are displayed in a sandboxed frame with an origin of their
+  own and **no network access**: scripts run, but they cannot call hermit, read the token or load anything from
+  the internet (images of the project that a page references are embedded when it is published). The page
+  itself loads nothing from other servers either: no fonts, no CDNs, and images on the web that a reply
+  mentions are shown as links.
+
 ### The orchestrate agent
 
 Small models do noticeably better with narrow jobs, short contexts and an external check of their work, but
@@ -281,8 +353,8 @@ task by creating `scripts/eval/tasks/<id>/{task.json,repo/,hidden/,solution/}`.
 
 Mark a model with `"vision": true` (under `provider.<id>.models.<model>`) and hermit sends it images:
 
-- `@screenshot.png` in a prompt attaches the image (PNG, JPEG, GIF, WebP; up to 20 MB), in the TUI and with
-  `hermit run`;
+- `@screenshot.png` in a prompt attaches the image (PNG, JPEG, GIF, WebP; up to 20 MB), in the TUI, the web
+  interface and with `hermit run`; the web interface also takes pasted and dropped images;
 - the `read` tool returns image files as images, so the model can look at screenshots, plots and diagrams in
   the project on its own;
 - images returned by MCP tools are passed on.
@@ -334,9 +406,11 @@ tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls
 
 ## Privacy and safety
 
-- The only code that opens sockets is `src/net/transport.cpp`. It is used for the model endpoint you selected
-  and for the remote MCP servers you configured, nothing else. Redirects are never followed.
+- The only code that opens outgoing connections is `src/net/transport.cpp`. It is used for the model endpoint
+  you selected and for the remote MCP servers you configured, nothing else. Redirects are never followed.
   `HTTP(S)_PROXY` variables are ignored.
+- hermit listens on a port only while `hermit remote` runs (`src/net/server.cpp`), and then only for its own web
+  interface, behind an access token. See "Remote control".
 - TLS: certificates and host names are verified against the system store (TLS 1.2+); use `tls.caFile` for a
   private CA. `tls.verify: false` exists for lab setups and is off unless you set it.
 - The `User-Agent` is the fixed string `hermit`. Requests contain your messages, the system prompt
@@ -345,7 +419,9 @@ tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls
 - Sessions are stored as plaintext JSON (not encrypted) in `~/.local/share/hermit/sessions/` or
   `$XDG_DATA_HOME/hermit/sessions/`. The directory and files use modes `0700`/`0600`, but they can contain
   prompts, responses, tool output, and images; protect sensitive conversations accordingly, including backups.
-- Text from models, files and commands is stripped of terminal escape sequences before it is drawn.
+  The same goes for the artifacts of the web interface in `artifacts/` next to it.
+- Text from models, files and commands is stripped of terminal escape sequences before it is drawn. The web
+  interface inserts it as text, never as HTML, under a content security policy without inline scripts.
 - Files are written atomically (temp file + rename), commands run in their own process group with a timeout
   and bounded output, and are killed when you interrupt.
 
@@ -354,7 +430,7 @@ tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls
 ```
 src/core         json, utf8 / glob / fs helpers, diff, process runner
 src/net          Url, Transport (Strategy) + TransportFactory (Abstract Factory), HttpResponseParser
-                 (state machine), HttpClient, SseParser
+                 (state machine), HttpClient, SseParser; HttpServer + HttpRequestParser for remote control
 src/llm          LlmClient interface, OpenAiClient, StreamAccumulator
 src/config       layered config loader
 src/permission   Ruleset, PermissionService, PermissionPrompter (interface implemented by the UI)
@@ -365,7 +441,9 @@ src/session      Session, SessionStore (Repository)
 src/sandbox      CommandRunner (Strategy): HostRunner, ContainerSandbox (docker/podman exec into one container)
 src/orchestrate  GitSnapshots (invisible tree checkpoints), Orchestrator (plan / implement / verify / review)
 src/agent        Agent loop, AgentListener (Observer)
-src/app          Engine (Facade used by both the TUI and `hermit run`)
+src/app          Engine (Facade used by the TUI, the web interface and `hermit run`)
+src/remote       RemoteApp (the web interface's server side: state, event stream, JSON API), ArtifactStore and
+                 the artifact tool; src/remote/web is the page (plain HTML/CSS/JS, embedded in the binary)
 src/tui          Terminal (RAII), InputDecoder, Screen (double buffer, diffed output), PromptEditor,
                  Transcript, Dialog hierarchy, ThemeRegistry, App (Mediator; Command objects for actions)
 tests            dependency-free test framework + unit tests with fake transports / LLM clients
@@ -373,11 +451,13 @@ tests            dependency-free test framework + unit tests with fake transport
 
 The agent runs on a worker thread and reports through `AgentListener`; the UI thread owns all UI state and
 receives events as closures through a queue plus a self-pipe. Network and tool code depend on interfaces, so
-tests replace sockets and the model with scripted fakes.
+tests replace sockets and the model with scripted fakes. The web interface is another `AgentListener`: it keeps
+the conversation as a list of items, sends every browser a snapshot when it connects and changes as server-sent
+events afterwards, and takes commands as small JSON requests.
 
 ## Not included (compared to opencode)
 
 LSP, web fetch / search, nested or parallel sub-agents, undo/redo snapshots, session sharing, plugins, custom slash
-commands, pasting images from the clipboard, syntax highlighting inside code blocks, and providers that are not
-OpenAI-compatible. Inline `<think>` tags are shown as text; `reasoning_content` / `reasoning` deltas are shown
+commands, and providers that are not OpenAI-compatible. Pasting images from the clipboard and syntax highlighting
+inside code blocks exist in the web interface only. Inline `<think>` tags are shown as text; `reasoning_content` / `reasoning` deltas are shown
 as thinking.

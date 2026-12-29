@@ -234,6 +234,21 @@ Config ConfigLoader::fromJson(const Json& json) {
   } else if (!o.isNull()) {
     throw std::runtime_error("orchestrate must be an object");
   }
+
+  if (const Json& r = json["remote"]; r.isObject()) {
+    cfg.remote.bind = r["bind"].stringOr(cfg.remote.bind);
+    const std::int64_t port = r["port"].asInt(cfg.remote.port);
+    if (port < 1 || port > 65535) throw std::runtime_error("remote: port must be between 1 and 65535");
+    cfg.remote.port = static_cast<int>(port);
+    cfg.remote.auth = r["auth"].asBool(true);
+    cfg.remote.token = resolveSecret(r["token"].asString());
+    if (r["token"].isString() && cfg.remote.token.size() < 8)
+      throw std::runtime_error("remote: token must be at least 8 characters (check the {env:...} or {file:...} it refers to)");
+    for (const auto& host : r["allowedHosts"].items())
+      if (host.isString()) cfg.remote.allowedHosts.push_back(str::toLower(host.asString()));
+  } else if (!r.isNull()) {
+    throw std::runtime_error("remote must be an object");
+  }
   return cfg;
 }
 
@@ -251,6 +266,8 @@ Config ConfigLoader::load(const Paths& paths, const fs::path& projectDir) {
   Json project = readFile(projectDir / "hermit.json");
   const bool strippedProviders = project.erase("provider");
   const bool strippedMcp = project.erase("mcp");
+  // Who may control the agent over the network is not for a repository to decide either.
+  const bool strippedRemote = project.erase("remote");
   // A project may ask for the sandbox and pick its image, but must not be able
   // to switch it off, give it the network or add runtime arguments (mounts).
   bool strippedSandbox = false;
@@ -275,6 +292,8 @@ Config ConfigLoader::load(const Paths& paths, const fs::path& projectDir) {
   if (strippedSandbox)
     cfg.warnings.push_back("Project hermit.json may only enable the sandbox and choose its image; other sandbox settings belong in " +
                            paths.globalConfig().string());
+  if (strippedRemote)
+    cfg.warnings.push_back("Ignored \"remote\" in project hermit.json; configure the web interface in " + paths.globalConfig().string());
   if (strippedMcp)
     cfg.warnings.push_back("Ignored \"mcp\" in project hermit.json; define MCP servers in " + paths.globalConfig().string());
   return cfg;

@@ -133,6 +133,8 @@ std::string Engine::systemPrompt(const std::string& agentName) const {
               "\nFiles outside the project directory are not available.\n</sandbox>";
   }
 
+  if (!interfaceNote_.empty()) prompt += "\n\n<interface>\n" + interfaceNote_ + "\n</interface>";
+
   constexpr std::size_t kMaxRules = 64 * 1024;
   std::vector<fs::path> ruleFiles = {paths_.configDir / "AGENTS.md", root_ / "AGENTS.md"};
   for (const auto& extra : config_.instructions) {
@@ -205,11 +207,13 @@ std::unique_ptr<LlmClient> Engine::clientFor(const ModelRef& model) const {
 }
 
 AgentOutcome Engine::run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
-                         AgentListener& listener, const CancelToken& cancel) {
+                         AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments) {
   Message user;
   user.role = Role::User;
   const bool vision = supportsImages(model);
   user.content = expandMentions(userText, vision ? &user.images : nullptr);
+  if (vision)
+    for (auto& image : attachments) user.images.push_back(std::move(image));
   if (user.content != userText || !user.images.empty()) user.meta = Json::object().set("display", userText);
   session.messages.push_back(std::move(user));
   if (session.title.empty()) {
@@ -218,6 +222,7 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
   }
   session.model = model.str();
   session.agent = agentName;
+  listener.onUserMessage(session.messages.back());
 
   AgentRunOptions options;
   options.model = model.model;

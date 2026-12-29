@@ -76,6 +76,15 @@ struct McpServerConfig {
   int timeoutSeconds = 60;
 };
 
+// The web interface of `hermit remote`.
+struct RemoteConfig {
+  std::string bind = "0.0.0.0";
+  int port = 9500;
+  bool auth = true;   // false: anyone who can reach the port controls the agent
+  std::string token;  // access token; empty: generated once and kept in the data directory
+  std::vector<std::string> allowedHosts;  // extra Host names accepted when auth is off
+};
+
 struct Config {
   std::string model;  // "provider/model"
   std::string theme = "hermit";
@@ -88,6 +97,7 @@ struct Config {
   std::vector<McpServerConfig> mcp;
   SandboxConfig sandbox;
   OrchestrateConfig orchestrate;
+  RemoteConfig remote;
   std::vector<std::string> warnings;
 
   const ProviderConfig* findProvider(std::string_view id) const;
@@ -111,6 +121,8 @@ struct Paths {
   fs::path savedProviders() const { return dataDir / "providers.json"; }
   fs::path stateFile() const { return dataDir / "state.json"; }
   fs::path sessionsDir() const { return dataDir / "sessions"; }
+  fs::path artifactsDir() const { return dataDir / "artifacts"; }
+  fs::path remoteToken() const { return dataDir / "remote-token"; }
 };
 
 class ConfigLoader {

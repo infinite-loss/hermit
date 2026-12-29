@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" data-theme="hermit">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>hermit · sign in</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-body">
+<form class="login" method="get" action="/">
+  <pre class="logo" aria-label="hermit">█ █ █▀▀ █▀█ █▀▄▀█ █ ▀█▀
+█▀█ ██▄ █▀▄ █ ▀ █ █  █ </pre>
+  <p class="login-text">This hermit asks for its access token. Open the address it printed when it started
+    (it ends in <code>?token=…</code>), or paste the token here.</p>
+  <!--error-->
+  <label class="login-row">
+    <span class="glyph">❯</span>
+    <input type="password" name="token" placeholder="access token" autocomplete="current-password" autofocus required>
+  </label>
+  <button class="seg seg-send" type="submit">unlock ↵</button>
+  <p class="login-hint">The token is also in <code>~/.local/share/hermit/remote-token</code> on the machine that runs hermit.</p>
+</form>
+</body>
+</html>

@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -84,6 +85,8 @@ fs::path normalize(const fs::path& path);
 
 std::string randomHex(std::size_t bytes);
 std::string base64Encode(std::string_view data);
+// Strict decoder (padding optional, no whitespace); nullopt for invalid input.
+std::optional<std::string> base64Decode(std::string_view data);
 
 // Images the model can be shown: PNG, JPEG, GIF, WebP.
 inline constexpr std::size_t kMaxImageBytes = 20u << 20;
