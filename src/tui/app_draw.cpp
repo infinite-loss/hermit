@@ -260,7 +260,12 @@ void App::drawFooter() {
     if (!permissions_.empty()) cx = screen_.put(cx + 2, y, "waiting for your approval", fgStyle(theme_->warning));
     else if (escArmedAt_ != 0) cx = screen_.put(cx + 2, y, "esc again to interrupt", fgStyle(theme_->warning));
     else cx = screen_.put(cx + 2, y, "esc interrupt", muted);
-    if (!queued_.empty()) cx = screen_.put(cx + 2, y, std::to_string(queued_.size()) + " queued", muted);
+    std::size_t queued = 0;
+    {
+      std::lock_guard lock(queuedMutex_);
+      queued = queued_.size();
+    }
+    if (queued) cx = screen_.put(cx + 2, y, std::to_string(queued) + " queued", muted);
   } else if (leader_) {
     cx = screen_.put(cx, y, "ctrl+x", fgStyle(theme_->primary).withBold());
     cx = screen_.put(cx + 1, y, "n new · l sessions · m models · a agents · t themes · c compact · h help · q quit", muted, W - cx - 3);

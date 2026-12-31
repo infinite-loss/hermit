@@ -90,6 +90,9 @@ class App : private PermissionPrompter {
   void registerCommands();
   void startRun(const std::string& text);
   void finishRun(const AgentOutcome& outcome);
+  void startNextQueued(const AgentOutcome& outcome);
+  void addUserBlock(const std::string& text);
+  std::vector<UserInput> takeQueued();
   void interrupt();
   void newSession();
   void openSession(const std::string& id);
@@ -162,6 +165,9 @@ class App : private PermissionPrompter {
   std::int64_t runStartMs_ = 0;
   std::int64_t genTokens_ = 0, genMs_ = 0;  // output tokens and streaming time of the current run
   std::string status_;
+  // Prompts typed while the agent works. The run takes them between its steps
+  // (on the worker thread), hence the lock.
+  std::mutex queuedMutex_;
   std::deque<std::string> queued_;
   std::thread worker_;
   std::vector<std::thread> background_;

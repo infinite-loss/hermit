@@ -77,6 +77,7 @@ class Agent::Subagents : public SubagentRunner {
     AgentRunOptions o = options_;
     o.systemPrompt += std::string(o.systemPrompt.empty() ? "" : "\n\n") + "<role>\n" + kSubagentRole + "\n</role>";
     o.shouldStop = nullptr;
+    o.pendingInput = nullptr;  // what the user sends goes to the agent they talk to
     o.checkpoint = nullptr;  // sub-agent conversations are not persisted
     Session session = Session::create(options_.root.string());
     session.messages.push_back(Message{Role::User, prompt, {}, {}, {}, {}});
@@ -190,6 +191,17 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
     if (cancel.cancelled()) {
       outcome.status = AgentOutcome::Status::Cancelled;
       return outcome;
+    }
+    if (options.pendingInput) {
+      std::vector<Message> input = options.pendingInput();
+      for (auto& message : input) {
+        session.messages.push_back(std::move(message));
+        listener.onUserMessage(session.messages.back());
+      }
+      if (!input.empty()) {
+        lastSignature.clear();  // the user may well ask for the same call again
+        checkpoint();
+      }
     }
     ChatRequest request;
     request.model = options.model;

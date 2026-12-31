@@ -108,6 +108,15 @@ struct Client {
     }
     return false;
   }
+  // The id of the permission request the agent waits on, 0 if none comes.
+  std::int64_t waitPermission() {
+    for (int i = 0; i < 1000; ++i) {
+      const Json state = get("/api/state").json()["state"];
+      if (state["permissions"].size() > 0) return state["permissions"].at(0)["id"].asInt();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return 0;
+  }
   // The conversation as the browsers see it.
   std::vector<Json> items() {
     std::vector<Json> out;
@@ -584,24 +593,44 @@ TEST(remote_takes_images_from_the_browser_and_asks_for_permission) {
   CHECK(c.get("/api/permissions").json()["configured"].size() > 0);
 }
 
+TEST(remote_hands_a_prompt_sent_during_a_run_to_the_model) {
+  Fixture f(R"("permission": {"bash": "ask"})");
+  f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo one"})"), test::FakeLlm::text("Blue it is.")};
+  RemoteApp app(*f.engine, {});
+  Client c{app};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "paint it"})").status, 200);
+  const std::int64_t id = c.waitPermission();
+  CHECK(id != 0);
+  // The agent is in the middle of a tool call: the message waits for it, not for the whole run.
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "make it blue"})").status, 200);
+  CHECK_EQ(c.get("/api/state").json()["state"]["queue"].size(), std::size_t(1));
+  CHECK_EQ(c.post("/api/permission", "{\"id\": " + std::to_string(id) + R"(, "reply": "once"})").status, 200);
+  CHECK(c.waitIdle());
+
+  CHECK_EQ(f.llm->requests.size(), std::size_t(2));
+  const auto& second = f.llm->requests.at(1).messages;
+  CHECK(second.at(second.size() - 2).role == Role::Tool);
+  CHECK(second.back().role == Role::User);
+  CHECK_EQ(second.back().content, std::string("make it blue"));
+
+  // One run: the message sits between the tool call and the answer to it.
+  std::string kinds;
+  for (const auto& item : c.items()) kinds += item["kind"].asString() + " ";
+  CHECK_EQ(kinds, std::string("user tool user assistant footer "));
+  CHECK_EQ(c.items().at(2)["text"].asString(), std::string("make it blue"));
+  CHECK_EQ(c.get("/api/state").json()["state"]["queue"].size(), std::size_t(0));
+}
+
 TEST(remote_rejected_permission_and_interrupt) {
   Fixture f(R"("permission": {"bash": "ask"})");
   f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo nope"})"), test::FakeLlm::text("ok, not running it")};
   RemoteApp app(*f.engine, {});
   Client c{app};
   CHECK_EQ(c.post("/api/prompt", R"({"text": "run it"})").status, 200);
+  CHECK(c.waitPermission() != 0);
+  // Sent while the tool call waits: it stays queued until the run can take it.
   CHECK_EQ(c.post("/api/prompt", R"({"text": "queued behind it"})").status, 200);
-  std::int64_t id = 0;
-  for (int i = 0; i < 1000 && id == 0; ++i) {
-    const Json state = c.get("/api/state").json()["state"];
-    if (state["permissions"].size() > 0) {
-      id = state["permissions"].at(0)["id"].asInt();
-      CHECK_EQ(state["queue"].size(), std::size_t(1));
-    } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-  }
-  CHECK(id != 0);
+  CHECK_EQ(c.get("/api/state").json()["state"]["queue"].size(), std::size_t(1));
   // Interrupting ends the wait and drops what was queued.
   CHECK_EQ(c.post("/api/interrupt").status, 200);
   CHECK(c.waitIdle());

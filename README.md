@@ -247,7 +247,7 @@ hermit 0.1.0 · remote control for ~/src/project
 Open one in a browser, on this machine or another one on your network (a phone works). The page is the
 terminal UI rebuilt for the web: streaming markdown with highlighted code, activity folded into one line per turn,
 diffs, the todo list, inline permission prompts (`y` / `a` / `n`), sessions in a sidebar, the same slash commands,
-`@file` mentions, `tab` to switch agents, `esc esc` to interrupt, prompts queued while the agent works, and the
+`@file` mentions, `tab` to switch agents, `esc esc` to interrupt, messages to the agent while it works, and the
 six themes. `ctrl+k` opens the command palette. Every browser that is connected sees and drives the same
 session, so you can start something at your desk and approve its commands from the sofa. hermit keeps running
 when the page is closed; `ctrl+c` in the terminal stops it.
@@ -386,7 +386,7 @@ files listed in `instructions`. `/init` asks the model to write one.
 
 | key                         | action                                         |
 |-----------------------------|------------------------------------------------|
-| `enter`                     | send (queues while the agent is working)       |
+| `enter`                     | send (while the agent works: it reads the message after its current step) |
 | `ctrl+j`, `alt+enter`       | newline (`shift+enter` where the terminal reports it) |
 | `tab` / `shift+tab`         | next / previous agent                          |
 | `esc` `esc`, `ctrl+c`       | interrupt the agent                            |
@@ -398,6 +398,11 @@ files listed in `instructions`. `/init` asks the model to write one.
 | `@`                         | fuzzy file mention; the file is attached       |
 | `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /themes /compact /details /thinking /export /init /reload /help /exit` (`/quit`, `/q`) |
 | `ctrl+a e k u w`, `alt+b f d` | line editing                                 |
+
+A message you send while the agent is working does not wait for the run to end and does not interrupt it: it
+is queued, and the model gets it with its next request, i.e. as soon as the tool call or response it is busy
+with is done. (During a sub-agent's work that is when the `task` call returns; the orchestrate agent takes it
+after its run.) Interrupting drops what is still queued.
 
 By default the model's thinking and tool calls between two messages are folded into one summary line
 (`▸ Thought, read 3 files, edited app.cpp, ran 2 commands`), so the conversation reads as what the model

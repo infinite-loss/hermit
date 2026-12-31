@@ -40,6 +40,10 @@ struct AgentRunOptions {
   // Checked after each round of tool calls; true ends the run as Completed
   // (e.g. once a sub-agent has submitted its result).
   std::function<bool()> shouldStop;
+  // What the user sent while the run was going, as session messages. Asked
+  // before every request to the model: the earliest a conversation can take a
+  // message, since the tool calls of a response are answered first.
+  std::function<std::vector<Message>()> pendingInput;
   std::function<void(const Session&)> checkpoint;  // persist after each step
 };
 

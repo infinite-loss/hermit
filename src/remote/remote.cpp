@@ -436,9 +436,22 @@ void RemoteApp::workerLoop() {
     }
     AgentOutcome outcome;
     if (job.kind == Job::Kind::Compact) outcome = engine_.compact(session_, model, quiet, cancel);
-    else outcome = engine_.run(session_, job.text, agent, model, *listener_, cancel, std::move(job.images));
+    else outcome = engine_.run(session_, job.text, agent, model, *listener_, cancel, std::move(job.images), [this] { return takeQueued(); });
     finishJob(job, outcome);
   }
+}
+
+// The prompts that were sent while the agent was working: the run takes them
+// between its steps, so the model reads them without having to finish first.
+std::vector<UserInput> RemoteApp::takeQueued() {
+  std::lock_guard lock(mutex_);
+  std::vector<UserInput> out;
+  while (!queue_.empty() && queue_.front().kind == Job::Kind::Prompt) {
+    out.push_back({std::move(queue_.front().text), std::move(queue_.front().images)});
+    queue_.pop_front();
+  }
+  if (!out.empty()) emitState();
+  return out;
 }
 
 void RemoteApp::finishJob(const Job& job, const AgentOutcome& outcome) {
@@ -494,7 +507,7 @@ void RemoteApp::finishJob(const Job& job, const AgentOutcome& outcome) {
     footer.text += std::string(" · ") + buf;
   }
   addItem(std::move(footer));
-  // Like the terminal UI: what was queued behind a failed or interrupted run is dropped.
+  // Like the terminal UI: what is still queued behind a failed or interrupted run is dropped.
   if (outcome.status != AgentOutcome::Status::Completed) queue_.clear();
   emitState();
   emit(Json::object().set("type", "sessions"));

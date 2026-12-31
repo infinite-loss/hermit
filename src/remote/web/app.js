@@ -898,7 +898,8 @@ function renderState() {
   if (st.queue.length) {
     const clear = h('button', { type: 'button', text: 'clear' });
     clear.addEventListener('click', () => act(api.post('/api/queue/clear')));
-    el.queue.append(h('span', { text: 'queued ' + st.queue.length + ':' }), h('span', { class: 'q-text', text: st.queue.map((q) => q.text.split('\n')[0]).join('  ·  ') }), clear);
+    const label = h('span', { text: 'queued ' + st.queue.length + ':', title: 'The model gets this with its next step: after the tool call or response it is busy with' });
+    el.queue.append(label, h('span', { class: 'q-text', text: st.queue.map((q) => q.text.split('\n')[0]).join('  ·  ') }), clear);
   }
 
   // todo list

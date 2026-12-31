@@ -16,8 +16,16 @@
 
 namespace hermit {
 
+// A message from the user: the text as typed plus attached images.
+struct UserInput {
+  std::string text;
+  std::vector<ImagePart> attachments;
+};
+
 class Engine {
  public:
+  // Hands over what the user sent since it was last asked (see Engine::run).
+  using InputSource = std::function<std::vector<UserInput>()>;
   // Factory for LLM clients; replaceable in tests.
   using ClientFactory = std::function<std::unique_ptr<LlmClient>(const ProviderConfig&)>;
 
@@ -56,8 +64,12 @@ class Engine {
 
   // Appends the user message and runs the agent loop to completion. `attachments`
   // are images that come with the message (dropped for models without vision).
+  // `followUps` is asked between the steps of the run for messages the user sent
+  // in the meantime; the model gets them with its next request instead of after
+  // the run. The orchestrate agent does not ask: its sub-agents have fixed jobs.
   AgentOutcome run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
-                   AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments = {});
+                   AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments = {},
+                   const InputSource& followUps = nullptr);
   // Replaces the history with a model-written summary.
   AgentOutcome compact(Session& session, const ModelRef& model, StreamListener& listener, const CancelToken& cancel);
   // Takes the provider by value semantics so it can run on a background thread.
@@ -70,6 +82,7 @@ class Engine {
 
  private:
   std::unique_ptr<LlmClient> clientFor(const ModelRef& model) const;
+  Message userMessage(const std::string& text, std::vector<ImagePart> attachments, bool vision) const;
   void applySandboxConfig();
 
   Config config_;

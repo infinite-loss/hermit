@@ -91,6 +91,7 @@ class RemoteApp : private PermissionPrompter {
   // --- worker thread
   void workerLoop();
   void finishJob(const Job& job, const AgentOutcome& outcome);
+  std::vector<UserInput> takeQueued();
   Reply ask(const PermissionRequest& request) override;
 
   // --- conversation (mutex_ held)

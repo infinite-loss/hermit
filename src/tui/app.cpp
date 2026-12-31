@@ -538,8 +538,9 @@ void App::submit() {
   editor_.clear();
   completion_ = Completion{};
   if (busy_) {
+    std::lock_guard lock(queuedMutex_);
     queued_.push_back(text);
-    toast("Queued; it will be sent when the current response finishes");
+    toast("Queued; the model gets it as soon as it can take a message");
     return;
   }
   startRun(text);
@@ -601,16 +602,33 @@ void App::registerCommands() {
   };
 }
 
-void App::startRun(const std::string& text) {
-  if (busy_) return;
-  if (worker_.joinable()) worker_.join();
-  const ModelRef model = effectiveModel();
+void App::addUserBlock(const std::string& text) {
   Block user;
   user.kind = Block::Kind::User;
   user.text = text;
   user.agentIndex = agentIndex_;
   transcript_.add(std::move(user));
   transcript_.scrollToBottom();
+}
+
+// On the worker thread, between two steps of a run: hands it what was typed in
+// the meantime, so the model reads it with its next request.
+std::vector<UserInput> App::takeQueued() {
+  std::vector<UserInput> out;
+  {
+    std::lock_guard lock(queuedMutex_);
+    for (auto& text : queued_) out.push_back({std::move(text), {}});
+    queued_.clear();
+  }
+  for (const auto& input : out) post([this, text = input.text] { addUserBlock(text); });
+  return out;
+}
+
+void App::startRun(const std::string& text) {
+  if (busy_) return;
+  if (worker_.joinable()) worker_.join();
+  const ModelRef model = effectiveModel();
+  addUserBlock(text);
   if (title_.empty()) title_ = utf8::truncate(str::trim(text.substr(0, text.find('\n'))), 60);
 
   busy_ = true;
@@ -624,7 +642,7 @@ void App::startRun(const std::string& text) {
   const CancelToken cancel = cancel_;
   const std::string agent = agentName();
   worker_ = std::thread([this, text, agent, model, cancel] {
-    AgentOutcome outcome = engine_.run(session_, text, agent, model, *listener_, cancel);
+    AgentOutcome outcome = engine_.run(session_, text, agent, model, *listener_, cancel, {}, [this] { return takeQueued(); });
     post([this, outcome] { finishRun(outcome); });
   });
 }
@@ -656,6 +674,7 @@ void App::finishRun(const AgentOutcome& outcome) {
     } else if (outcome.status == AgentOutcome::Status::Failed) {
       toast("Compaction failed: " + outcome.error, theme_->error);
     }
+    startNextQueued(outcome);
     return;
   }
   Block b;
@@ -686,14 +705,23 @@ void App::finishRun(const AgentOutcome& outcome) {
   }
   transcript_.add(std::move(footer));
   usage_ = session_.lastUsage;
+  startNextQueued(outcome);
+}
 
-  if (outcome.status == AgentOutcome::Status::Completed && !queued_.empty()) {
-    const std::string next = queued_.front();
-    queued_.pop_front();
-    startRun(next);
-  } else {
-    queued_.clear();
+// What the run did not take any more starts the next one; behind a failed or
+// interrupted run it is dropped.
+void App::startNextQueued(const AgentOutcome& outcome) {
+  std::string next;
+  {
+    std::lock_guard lock(queuedMutex_);
+    if (outcome.status == AgentOutcome::Status::Completed && !queued_.empty()) {
+      next = std::move(queued_.front());
+      queued_.pop_front();
+    } else {
+      queued_.clear();
+    }
   }
+  if (!next.empty()) startRun(next);
 }
 
 void App::interrupt() {
@@ -708,7 +736,10 @@ void App::newSession() {
   transcript_.clear();
   title_.clear();
   usage_ = Usage{};
-  queued_.clear();
+  {
+    std::lock_guard lock(queuedMutex_);
+    queued_.clear();
+  }
   engine_.permissions().clearApprovals();
   engine_.todos().set({});
 }

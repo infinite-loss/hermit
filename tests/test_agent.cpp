@@ -12,7 +12,9 @@ struct Recorder : AgentListener {
   std::string text;
   std::vector<std::string> started, ended;
   std::vector<ToolResult> results;
+  std::vector<std::string> users;
   std::function<void(const ToolCall&)> onStart;
+  void onUserMessage(const Message& message) override { users.push_back(message.content); }
   void onTextDelta(std::string_view t) override { text += t; }
   void onReasoningDelta(std::string_view) override {}
   void onToolStart(const ToolCall& call, const std::string& summary) override {
@@ -186,6 +188,66 @@ TEST(agent_runs_tools_and_feeds_results_back) {
   CHECK(checkpoints >= 5);
   // The third request carries the whole history.
   CHECK_EQ(f.llm.requests.at(2).messages.size(), std::size_t(6));
+}
+
+TEST(agent_takes_messages_the_user_sends_during_a_run) {
+  AgentFixture f;
+  fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
+  f.llm.script.push_back(test::FakeLlm::call("read", R"({"filePath":"note.txt"})", "c1"));
+  f.llm.script.push_back(test::FakeLlm::text("Bread it is."));
+  std::vector<std::string> typed;
+  f.rec.onStart = [&](const ToolCall&) { typed.push_back("make it bread"); };  // arrives while the tool runs
+  f.options.pendingInput = [&] {
+    std::vector<Message> out;
+    for (const auto& text : typed) out.push_back(Message{Role::User, text, {}, {}, {}, {}});
+    typed.clear();
+    return out;
+  };
+  int checkpoints = 0;
+  f.options.checkpoint = [&](const Session& s) {
+    if (s.messages.back().role == Role::User) ++checkpoints;
+  };
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // The tool call is answered first, then the model reads the message: user, call, result, user, answer.
+  CHECK_EQ(f.session.messages.size(), std::size_t(5));
+  CHECK(f.session.messages[2].role == Role::Tool);
+  CHECK(f.session.messages[3].role == Role::User);
+  CHECK_EQ(f.session.messages[3].content, std::string("make it bread"));
+  CHECK_EQ(f.llm.requests.size(), std::size_t(2));
+  CHECK_EQ(f.llm.requests.at(0).messages.size(), std::size_t(2));  // nothing was waiting at the start
+  CHECK_EQ(f.llm.requests.at(1).messages.back().content, std::string("make it bread"));
+  CHECK_EQ(f.rec.users.size(), std::size_t(1));
+  CHECK_EQ(f.rec.users.at(0), std::string("make it bread"));
+  CHECK_EQ(checkpoints, 1);  // saved as soon as it is part of the conversation
+}
+
+TEST(messages_sent_during_a_sub_agent_go_to_the_main_agent) {
+  AgentFixture f;
+  fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
+  f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Find the note","prompt":"Read note.txt and report it."})", "t1"));
+  f.llm.script.push_back(test::FakeLlm::call("read", R"({"filePath":"note.txt"})", "s1"));
+  f.llm.script.push_back(test::FakeLlm::text("The note says: remember the milk"));
+  f.llm.script.push_back(test::FakeLlm::text("Stopping here."));
+  std::vector<std::string> typed;
+  f.rec.onStart = [&](const ToolCall& call) {
+    if (call.name == "read") typed.push_back("stop after this");
+  };
+  f.options.pendingInput = [&] {
+    std::vector<Message> out;
+    for (const auto& text : typed) out.push_back(Message{Role::User, text, {}, {}, {}, {}});
+    typed.clear();
+    return out;
+  };
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // The sub-agent's second request does not carry it; the parent's next one does.
+  CHECK_EQ(f.llm.requests.size(), std::size_t(4));
+  for (const auto& m : f.llm.requests.at(2).messages) CHECK(m.content != "stop after this");
+  CHECK_EQ(f.llm.requests.at(3).messages.back().content, std::string("stop after this"));
+  CHECK_EQ(f.session.messages.size(), std::size_t(5));
+  CHECK(f.session.messages[2].role == Role::Tool);
+  CHECK(f.session.messages[3].role == Role::User);
 }
 
 TEST(task_tool_runs_a_sub_agent_in_a_fresh_context) {
@@ -440,6 +502,33 @@ TEST(engine_run_persists_session_and_applies_rules) {
   AgentOutcome unknown = f.engine->run(bad, "x", "build", ModelRef{"ghost", "m"}, rec, CancelToken());
   CHECK(unknown.status == AgentOutcome::Status::Failed);
   CHECK(unknown.error.find("unknown provider") != std::string::npos);
+}
+
+TEST(engine_run_hands_follow_ups_to_the_model_between_steps) {
+  EngineFixture f;
+  fsutil::writeFileAtomic(f.root / "a.txt", "alpha");
+  f.llm->script.push_back(test::FakeLlm::call("list", R"({"path":"."})", "c1"));
+  f.llm->script.push_back(test::FakeLlm::text("done"));
+  Session session = Session::create(f.engine->root().string());
+  Recorder rec;
+  std::vector<UserInput> typed;
+  rec.onStart = [&](const ToolCall&) { typed.push_back({"also look at @a.txt", {}}); };
+  AgentOutcome out = f.engine->run(session, "go", "build", ModelRef{"p", "small"}, rec, CancelToken(), {}, [&] {
+    std::vector<UserInput> taken;
+    taken.swap(typed);
+    return taken;
+  });
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // user, call, result, follow-up, answer: the follow-up is a user message like the first one.
+  CHECK_EQ(session.messages.size(), std::size_t(5));
+  CHECK(session.messages[3].role == Role::User);
+  CHECK(session.messages[3].content.find("<file path=\"a.txt\">\nalpha\n</file>") != std::string::npos);
+  CHECK_EQ(session.messages[3].meta["display"].asString(), std::string("also look at @a.txt"));
+  CHECK_EQ(session.title, std::string("go"));
+  CHECK_EQ(f.llm->requests.at(1).messages.back().content, session.messages[3].content);
+  auto stored = f.engine->sessions().load(session.id);
+  CHECK(stored.has_value());
+  CHECK_EQ(stored->messages.size(), std::size_t(5));
 }
 
 TEST(engine_compact_replaces_history_with_summary) {

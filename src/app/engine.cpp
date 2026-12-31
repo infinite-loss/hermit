@@ -206,16 +206,21 @@ std::unique_ptr<LlmClient> Engine::clientFor(const ModelRef& model) const {
   return clientFactory_(*provider);
 }
 
-AgentOutcome Engine::run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
-                         AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments) {
+Message Engine::userMessage(const std::string& text, std::vector<ImagePart> attachments, bool vision) const {
   Message user;
   user.role = Role::User;
-  const bool vision = supportsImages(model);
-  user.content = expandMentions(userText, vision ? &user.images : nullptr);
+  user.content = expandMentions(text, vision ? &user.images : nullptr);
   if (vision)
     for (auto& image : attachments) user.images.push_back(std::move(image));
-  if (user.content != userText || !user.images.empty()) user.meta = Json::object().set("display", userText);
-  session.messages.push_back(std::move(user));
+  if (user.content != text || !user.images.empty()) user.meta = Json::object().set("display", text);
+  return user;
+}
+
+AgentOutcome Engine::run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
+                         AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments,
+                         const InputSource& followUps) {
+  const bool vision = supportsImages(model);
+  session.messages.push_back(userMessage(userText, std::move(attachments), vision));
   if (session.title.empty()) {
     std::string firstLine = str::trim(userText.substr(0, userText.find('\n')));
     session.title = utf8::truncate(firstLine.empty() ? "Untitled" : firstLine, 60);
@@ -238,6 +243,12 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
     }
   };
   options.checkpoint(session);
+  if (followUps)
+    options.pendingInput = [&] {
+      std::vector<Message> messages;
+      for (auto& input : followUps()) messages.push_back(userMessage(input.text, std::move(input.attachments), vision));
+      return messages;
+    };
 
   AgentOutcome outcome;
   try {
