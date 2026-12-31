@@ -30,6 +30,13 @@ struct FakeRunner : CommandRunner {
     r.output = "from-sandbox";
     return r;
   }
+  ProcessResult stream(const std::string& command, const fs::path& cwd, const CancelToken&, const OutputSink& onOutput) override {
+    calls.emplace_back("stream: " + command, cwd);
+    onOutput("from-sandbox\n");
+    ProcessResult r;
+    r.exitCode = 0;
+    return r;
+  }
   bool canRunIn(const fs::path& cwd) const override { return fsutil::isWithin(root, cwd); }
 };
 
@@ -178,6 +185,20 @@ TEST(sandbox_integration_docker) {
   CHECK(r.timedOut);
   r = box.run("ps -eo args | grep -c '^sleep 30[01]' || true", tmp.path(), 30000, CancelToken(), 1 << 20);
   CHECK_EQ(str::trim(r.output), std::string("0"));
+  // A background command runs in the container too, and stopping it ends it there.
+  {
+    BackgroundJobs jobs;
+    const std::string id = jobs.start("echo up; (sleep 302 & sleep 303)", "", tmp.path(), &box);
+    auto first = jobs.read(id, 1500, CancelToken());
+    CHECK(first.has_value() && first->info.running);
+    CHECK_EQ(first->output, std::string("up\n"));
+    r = box.run("ps -eo args | grep -c '^sleep 30[23]' || true", tmp.path(), 30000, CancelToken(), 1 << 20);
+    CHECK_EQ(str::trim(r.output), std::string("2"));
+    auto stopped = jobs.stop(id);
+    CHECK(stopped.has_value() && !stopped->info.running && stopped->info.stopped);
+    r = box.run("ps -eo args | grep -c '^sleep 30[23]' || true", tmp.path(), 30000, CancelToken(), 1 << 20);
+    CHECK_EQ(str::trim(r.output), std::string("0"));
+  }
   // A container that disappears is restarted transparently.
   runProcess({"docker", "rm", "--force", box.containerName()}, ProcessOptions{});
   r = box.run("echo back", tmp.path(), 30000, CancelToken(), 1 << 20);

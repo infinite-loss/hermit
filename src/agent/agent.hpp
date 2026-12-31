@@ -36,6 +36,10 @@ struct AgentRunOptions {
   fs::path root;
   int maxSteps = 100;
   CommandRunner* runner = nullptr;                 // where bash runs; nullptr: host
+  // Commands running in the background, for the bash tools. The run tells the
+  // model when one of them ended (`reportEndedJobs`) with its next request.
+  BackgroundJobs* jobs = nullptr;
+  bool reportEndedJobs = true;
   bool vision = false;                             // the model accepts images
   // Checked after each round of tool calls; true ends the run as Completed
   // (e.g. once a sub-agent has submitted its result).
@@ -45,6 +49,12 @@ struct AgentRunOptions {
   // message, since the tool calls of a response are answered first.
   std::function<std::vector<Message>()> pendingInput;
   std::function<void(const Session&)> checkpoint;  // persist after each step
+  // Automatic compaction: when the last response used `compactAt` of the
+  // context window (or the endpoint refuses a request as too long), the older
+  // part of the history is replaced by a summary and the run goes on.
+  bool autoCompact = false;
+  std::int64_t contextWindow = 0;  // tokens; 0: unknown, compaction only after a refusal
+  double compactAt = 0.8;
 };
 
 class Agent {

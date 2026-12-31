@@ -27,6 +27,9 @@ struct ProcessOptions {
   // cancel), before its process group gets SIGTERM. Used to stop work the
   // process started elsewhere, e.g. inside a container.
   std::function<void()> onKill;
+  // Gets the output as it arrives, in addition to ProcessResult::output
+  // (which stops growing at maxOutputBytes; this does not).
+  std::function<void(std::string_view)> onOutput;
 };
 
 // Runs argv[0] (searched in PATH) with stdin from /dev/null in its own session.

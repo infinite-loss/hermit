@@ -15,6 +15,8 @@
 
 namespace hermit {
 
+class BackgroundJobs;
+
 struct TodoItem {
   std::string content;
   std::string status;  // pending | in_progress | completed | cancelled
@@ -54,6 +56,7 @@ struct ToolContext {
   CommandRunner* runner = nullptr;  // where bash runs; nullptr: on the host
   bool vision = false;               // the model accepts images
   SubagentRunner* subagents = nullptr;  // nullptr: sub-agents are not available
+  BackgroundJobs* jobs = nullptr;       // nullptr: commands cannot run in the background
   CancelToken cancel;
 };
 
@@ -79,6 +82,9 @@ class Tool {
   virtual Json parameters() const = 0;  // JSON schema
   // Which permission governs this tool ("edit" covers write and edit).
   virtual std::string permission() const { return name(); }
+  // True when calling it again with the same arguments is how it is meant to
+  // be used (polling), so repetition is no sign of a model going in circles.
+  virtual bool repeatable() const { return false; }
   // One-line description of a call for the UI, before it runs.
   virtual std::string summarize(const Json& args, const ToolContext& ctx) const;
   // Throws ToolError / PermissionDenied; both are reported back to the model.
@@ -125,6 +131,7 @@ class ForwardingTool : public Tool {
   std::string description() const override { return target_.description(); }
   Json parameters() const override { return target_.parameters(); }
   std::string permission() const override { return target_.permission(); }
+  bool repeatable() const override { return target_.repeatable(); }
   std::string summarize(const Json& args, const ToolContext& ctx) const override { return target_.summarize(args, ctx); }
   ToolResult execute(const Json& args, ToolContext& ctx) override { return target_.execute(args, ctx); }
 
@@ -137,6 +144,8 @@ std::unique_ptr<Tool> makeReadTool();
 std::unique_ptr<Tool> makeWriteTool();
 std::unique_ptr<Tool> makeEditTool();
 std::unique_ptr<Tool> makeBashTool();
+std::unique_ptr<Tool> makeBashOutputTool();
+std::unique_ptr<Tool> makeBashStopTool();
 std::unique_ptr<Tool> makeGlobTool();
 std::unique_ptr<Tool> makeGrepTool();
 std::unique_ptr<Tool> makeListTool();

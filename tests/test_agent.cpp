@@ -1,9 +1,11 @@
 #include <thread>
 
 #include "agent/agent.hpp"
+#include "agent/compact.hpp"
 #include "app/engine.hpp"
 #include "fakes.hpp"
 #include "test.hpp"
+#include "tools/jobs.hpp"
 
 using namespace hermit;
 
@@ -12,7 +14,11 @@ struct Recorder : AgentListener {
   std::string text;
   std::vector<std::string> started, ended;
   std::vector<ToolResult> results;
-  std::vector<std::string> users;
+  std::vector<std::string> users, notices;
+  void onNotice(const std::string& notice) override { notices.push_back(notice); }
+  bool noticed(const std::string& part) const {
+    return std::any_of(notices.begin(), notices.end(), [&](const std::string& n) { return n.find(part) != std::string::npos; });
+  }
   std::function<void(const ToolCall&)> onStart;
   void onUserMessage(const Message& message) override { users.push_back(message.content); }
   void onTextDelta(std::string_view t) override { text += t; }
@@ -104,7 +110,7 @@ TEST(agent_answers_without_tools) {
   const ChatRequest& req = f.llm.requests.at(0);
   CHECK(req.messages.at(0).role == Role::System);
   CHECK_EQ(req.messages.at(0).content, std::string("SYSTEM"));
-  CHECK_EQ(req.tools.size(), std::size_t(10));
+  CHECK_EQ(req.tools.size(), std::size_t(12));
 }
 
 TEST(agent_recovers_when_a_response_hits_the_output_limit) {
@@ -190,6 +196,184 @@ TEST(agent_runs_tools_and_feeds_results_back) {
   CHECK_EQ(f.llm.requests.at(2).messages.size(), std::size_t(6));
 }
 
+namespace {
+// Two tool rounds whose results are too large to be kept side by side when
+// the history is compacted (the recent part is at least 8000 characters).
+void scriptTwoBigReads(AgentFixture& f, std::int64_t usedAfterFirst, std::int64_t usedAfterSecond, int lineCount = 100) {
+  auto lines = [&](char fill) {
+    std::string text;
+    for (int i = 0; i < lineCount; ++i) text += std::string(60, fill) + "\n";
+    return text;
+  };
+  fsutil::writeFileAtomic(f.tmp.path() / "one.txt", lines('a'));
+  fsutil::writeFileAtomic(f.tmp.path() / "two.txt", lines('b'));
+  f.llm.script.push_back(test::FakeLlm::used(test::FakeLlm::call("read", R"({"filePath":"one.txt"})", "c1"), usedAfterFirst));
+  f.llm.script.push_back(test::FakeLlm::used(test::FakeLlm::call("read", R"({"filePath":"two.txt"})", "c2"), usedAfterSecond));
+}
+}  // namespace
+
+TEST(agent_compacts_the_history_when_the_context_fills_up) {
+  AgentFixture f;
+  f.options.autoCompact = true;
+  f.options.contextWindow = 1000;
+  scriptTwoBigReads(f, 500, 900);
+  f.llm.script.push_back(test::FakeLlm::text("SUMMARY: read one.txt, all a's."));
+  f.llm.script.push_back(test::FakeLlm::text("Finished."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  CHECK(f.rec.noticed("Context 90% full (900 of 1000 tokens)"));
+  CHECK(f.rec.noticed("Compacted: a summary replaces the first 3 of 5 messages"));
+
+  // The third request asks for the summary of what is not kept: no tools, the first round only.
+  CHECK_EQ(f.llm.requests.size(), std::size_t(4));
+  const ChatRequest& summarise = f.llm.requests.at(2);
+  CHECK(summarise.tools.empty());
+  CHECK(summarise.messages.back().content.find("do it") != std::string::npos);
+  CHECK(summarise.messages.back().content.find("aaaa") != std::string::npos);
+  CHECK(summarise.messages.back().content.find("bbbb") == std::string::npos);
+
+  // question, summary, note, the last round as it was (call, result), the answer.
+  const auto& m = f.session.messages;
+  CHECK_EQ(m.size(), std::size_t(6));
+  CHECK_EQ(m[0].meta["display"].asString(), std::string("Conversation compacted"));
+  CHECK_EQ(m[1].content, std::string("SUMMARY: read one.txt, all a's."));
+  CHECK(m[2].role == Role::User);
+  CHECK(m[2].meta["notice"].isString());
+  CHECK(m[2].content.find("<user_message>\ndo it\n</user_message>") != std::string::npos);
+  CHECK(m[3].role == Role::Assistant);
+  CHECK_EQ(m[3].toolCalls.at(0).id, std::string("c2"));
+  CHECK(m[4].role == Role::Tool);
+  CHECK(m[4].content.find("bbbb") != std::string::npos);
+  CHECK_EQ(m[5].content, std::string("Finished."));
+  // The model goes on from exactly that.
+  CHECK_EQ(f.llm.requests.at(3).messages.size(), std::size_t(6));  // system + the five before the answer
+  CHECK(f.llm.requests.at(3).messages.back().role == Role::Tool);
+
+  // Switched off, the history is left alone.
+  AgentFixture g;
+  g.options.contextWindow = 1000;
+  scriptTwoBigReads(g, 500, 900);
+  g.llm.script.push_back(test::FakeLlm::text("Finished."));
+  CHECK(g.run().status == AgentOutcome::Status::Completed);
+  CHECK_EQ(g.session.messages.size(), std::size_t(6));
+  CHECK(g.rec.notices.empty());
+}
+
+TEST(agent_compacts_when_the_endpoint_refuses_a_request_as_too_long) {
+  AgentFixture f;
+  f.options.autoCompact = true;  // no context size known: nothing announces the overflow
+  scriptTwoBigReads(f, 0, 0, 300);
+  f.llm.script.push_back(test::FakeLlm::error("This model's maximum context length is 1000 tokens. However, you requested 1400 tokens."));
+  f.llm.script.push_back(test::FakeLlm::text("SUMMARY"));
+  f.llm.script.push_back(test::FakeLlm::text("Finished."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  CHECK(f.rec.noticed("did not fit the model's context window"));
+  CHECK_EQ(f.session.messages.size(), std::size_t(6));
+  CHECK_EQ(f.session.messages[1].content, std::string("SUMMARY"));
+  CHECK_EQ(f.session.messages[5].content, std::string("Finished."));
+
+  // Once per request: an endpoint that still refuses ends the run with its error.
+  AgentFixture g;
+  g.options.autoCompact = true;
+  scriptTwoBigReads(g, 0, 0, 300);
+  g.llm.script.push_back(test::FakeLlm::error("maximum context length exceeded"));
+  g.llm.script.push_back(test::FakeLlm::text("SUMMARY"));
+  g.llm.script.push_back(test::FakeLlm::error("maximum context length exceeded"));
+  out = g.run();
+  CHECK(out.status == AgentOutcome::Status::Failed);
+  CHECK(out.error.find("maximum context length") != std::string::npos);
+
+  // Other errors, and overflows with compaction off, fail as before.
+  AgentFixture h;
+  scriptTwoBigReads(h, 0, 0, 300);
+  h.llm.script.push_back(test::FakeLlm::error("maximum context length exceeded"));
+  CHECK(h.run().status == AgentOutcome::Status::Failed);
+  CHECK_EQ(h.session.messages.size(), std::size_t(5));
+  CHECK(looksLikeContextOverflow("the request exceeds the available context size, try increasing it"));
+  CHECK(!looksLikeContextOverflow("connection refused"));
+}
+
+TEST(a_failed_compaction_does_not_end_the_run) {
+  AgentFixture f;
+  f.options.autoCompact = true;
+  f.options.contextWindow = 1000;
+  scriptTwoBigReads(f, 500, 900);
+  f.llm.script.push_back(test::FakeLlm::error("out of memory"));
+  f.llm.script.push_back(test::FakeLlm::text("Finished anyway."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  CHECK(f.rec.noticed("Compaction failed: out of memory"));
+  CHECK_EQ(f.session.messages.size(), std::size_t(6));  // untouched: user, two rounds, answer
+  CHECK_EQ(f.session.messages[0].content, std::string("do it"));
+
+  // With everything recent there is nothing to summarise, and it says so once.
+  AgentFixture g;
+  g.options.autoCompact = true;
+  g.options.contextWindow = 1000;
+  g.llm.script.push_back(test::FakeLlm::used(test::FakeLlm::call("list", R"({"path":"."})", "c1"), 900));
+  g.llm.script.push_back(test::FakeLlm::used(test::FakeLlm::call("list", R"({"path":"."})", "c2"), 950));
+  g.llm.script.push_back(test::FakeLlm::text("Finished."));
+  CHECK(g.run().status == AgentOutcome::Status::Completed);
+  CHECK_EQ(std::count_if(g.rec.notices.begin(), g.rec.notices.end(), [](const std::string& n) { return n.find("Nothing to compact") == 0; }), 1);
+  CHECK_EQ(g.llm.requests.size(), std::size_t(3));
+}
+
+TEST(compaction_keeps_what_the_user_asked_for) {
+  test::FakeLlm llm;
+  CompactOptions options;
+  options.model = "m";
+  options.contextWindow = 10000;  // 8000 characters may stay as they are
+  options.keepRecent = true;
+  auto round = [](Session& s, const std::string& id, char fill) {
+    Message call{Role::Assistant, "", {}, {}, {}, {}};
+    call.toolCalls.push_back({id, "read", "{}"});
+    s.messages.push_back(call);
+    Message result{Role::Tool, std::string(15000, fill), {}, {}, {}, {}};
+    result.toolCallId = id;
+    s.messages.push_back(result);
+  };
+
+  // Compacted twice: the request is carried from one note to the next.
+  Session session = Session::create("/proj");
+  Message first{Role::User, "expanded text of the request", {}, {}, {}, {}};
+  first.meta = Json::object().set("display", "port the parser to @grammar.txt");
+  session.messages.push_back(first);
+  round(session, "c1", 'a');
+  round(session, "c2", 'b');
+  llm.script.push_back(test::FakeLlm::text("FIRST SUMMARY"));
+  CHECK(compactSession(llm, session, options, CancelToken()));
+  CHECK_EQ(session.messages.size(), std::size_t(5));
+  CHECK(session.messages[2].content.find("port the parser to @grammar.txt") != std::string::npos);
+  round(session, "c3", 'c');
+  llm.script.push_back(test::FakeLlm::text("SECOND SUMMARY"));
+  CHECK(compactSession(llm, session, options, CancelToken()));
+  CHECK_EQ(session.messages.size(), std::size_t(5));
+  CHECK_EQ(session.messages[1].content, std::string("SECOND SUMMARY"));
+  CHECK(session.messages[2].content.find("port the parser to @grammar.txt") != std::string::npos);
+  CHECK_EQ(session.messages[3].toolCalls.at(0).id, std::string("c3"));
+  CHECK(llm.requests.at(1).messages.back().content.find("FIRST SUMMARY") != std::string::npos);
+  // A result larger than everything that may stay is kept in part.
+  CHECK(session.messages[4].content.size() < 13000);
+  CHECK(session.messages[4].content.find("cut by hermit") != std::string::npos);
+
+  // A message the user just sent stays as it is, and needs no note before it.
+  Session fresh = Session::create("/proj");
+  fresh.messages.push_back(Message{Role::User, "old question", {}, {}, {}, {}});
+  fresh.messages.push_back(Message{Role::Assistant, std::string(30000, 'x'), {}, {}, {}, {}});
+  fresh.messages.push_back(Message{Role::User, "new question", {}, {}, {}, {}});
+  llm.script.push_back(test::FakeLlm::text("THIRD SUMMARY"));
+  CHECK(compactSession(llm, fresh, options, CancelToken()));
+  CHECK_EQ(fresh.messages.size(), std::size_t(3));
+  CHECK_EQ(fresh.messages[2].content, std::string("new question"));
+
+  // Nothing but recent messages: left alone, and the model is not asked.
+  Session small = Session::create("/proj");
+  small.messages.push_back(Message{Role::User, "hi", {}, {}, {}, {}});
+  CHECK(!compactSession(llm, small, options, CancelToken()));
+  CHECK_EQ(llm.requests.size(), std::size_t(3));
+}
+
 TEST(agent_takes_messages_the_user_sends_during_a_run) {
   AgentFixture f;
   fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
@@ -248,6 +432,39 @@ TEST(messages_sent_during_a_sub_agent_go_to_the_main_agent) {
   CHECK_EQ(f.session.messages.size(), std::size_t(5));
   CHECK(f.session.messages[2].role == Role::Tool);
   CHECK(f.session.messages[3].role == Role::User);
+}
+
+TEST(agent_tells_the_model_when_a_background_command_ended) {
+  AgentFixture f;
+  BackgroundJobs jobs;
+  f.options.jobs = &jobs;
+  f.llm.script.push_back(test::FakeLlm::call("bash", R"({"command":"echo listening; sleep 1.3; echo crashed; exit 9","background":true})", "c1"));
+  f.llm.script.push_back(test::FakeLlm::call("bash", R"({"command":"sleep 1.5"})", "c2"));
+  f.llm.script.push_back(test::FakeLlm::text("The server crashed."));
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  // user, start, result, wait, result, note about the end, answer.
+  CHECK_EQ(f.session.messages.size(), std::size_t(7));
+  CHECK(f.session.messages[2].content.find("Started in the background as bg1") == 0);
+  const Message& note = f.session.messages[5];
+  CHECK(note.role == Role::User);
+  CHECK(note.content.find("[hermit] The background command bg1 (`echo listening; sleep 1.3; echo crashed; exit 9`) ended with exit code 9.") == 0);
+  CHECK(note.content.find("crashed\n") != std::string::npos);
+  CHECK_EQ(note.meta["notice"].asString(), std::string("Background command bg1 ended with exit code 9"));
+  CHECK(f.rec.noticed("Background command bg1 ended with exit code 9"));
+  CHECK_EQ(f.llm.requests.at(2).messages.back().content, note.content);
+
+  // Reading the same output three times in a row is polling, not a loop: nobody is asked.
+  AgentFixture g;
+  g.options.jobs = &jobs;
+  g.llm.script.push_back(test::FakeLlm::call("bash", R"({"command":"sleep 30","background":true})", "c1"));
+  for (int i = 0; i < 4; ++i) g.llm.script.push_back(test::FakeLlm::call("bash_output", R"({"id":"bg2"})", "p" + std::to_string(i)));
+  g.llm.script.push_back(test::FakeLlm::call("bash_stop", R"({"id":"bg2"})", "c2"));
+  g.llm.script.push_back(test::FakeLlm::text("Stopped."));
+  CHECK(g.run().status == AgentOutcome::Status::Completed);
+  CHECK(g.prompter.asked.empty());
+  CHECK_EQ(g.session.messages.size(), std::size_t(14));  // no note: the model stopped it itself
+  CHECK(g.session.messages[12].content.find("bg2 was stopped") == 0);
 }
 
 TEST(task_tool_runs_a_sub_agent_in_a_fresh_context) {
@@ -531,13 +748,30 @@ TEST(engine_run_hands_follow_ups_to_the_model_between_steps) {
   CHECK_EQ(stored->messages.size(), std::size_t(5));
 }
 
+TEST(engine_run_compacts_by_the_configured_context_size) {
+  const char* provider = R"("provider": {"p": {"baseUrl": "http://localhost:9/v1", "models": {"tiny": {"contextWindow": 1000}}}})";
+  auto notices = [&](const std::string& extra) {
+    EngineFixture f("{" + extra + provider + "}");
+    f.llm->script.push_back(test::FakeLlm::used(test::FakeLlm::call("list", R"({"path":"."})", "c1"), 600));
+    f.llm->script.push_back(test::FakeLlm::text("done"));
+    Session session = Session::create(f.engine->root().string());
+    Recorder rec;
+    CHECK(f.engine->run(session, "go", "build", ModelRef{"p", "tiny"}, rec, CancelToken()).status == AgentOutcome::Status::Completed);
+    return rec.notices;
+  };
+  CHECK(notices("").empty());  // 60% of the window: below the default of 80%
+  const auto lowered = notices(R"("compaction": {"threshold": 0.5}, )");
+  CHECK(!lowered.empty() && lowered.at(0).find("Context 60% full") == 0);
+  CHECK(notices(R"("compaction": {"auto": false, "threshold": 0.5}, )").empty());
+}
+
 TEST(engine_compact_replaces_history_with_summary) {
   EngineFixture f;
   Session session = Session::create(f.engine->root().string());
   for (int i = 0; i < 6; ++i) session.messages.push_back(Message{i % 2 ? Role::Assistant : Role::User, "message " + std::to_string(i), {}, {}, {}, {}});
   f.llm->script.push_back(test::FakeLlm::text("SUMMARY"));
   Recorder rec;
-  CHECK(f.engine->compact(session, ModelRef{"p", "big"}, rec, CancelToken()).status == AgentOutcome::Status::Completed);
+  CHECK(f.engine->compact(session, ModelRef{"p", "big"}, CancelToken()).status == AgentOutcome::Status::Completed);
   CHECK_EQ(session.messages.size(), std::size_t(2));
   CHECK_EQ(session.messages[1].content, std::string("SUMMARY"));
   CHECK(f.llm->requests.at(0).tools.empty());

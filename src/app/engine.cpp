@@ -7,6 +7,7 @@
 #include <cctype>
 #include <ctime>
 
+#include "agent/compact.hpp"
 #include "llm/openai_client.hpp"
 #include "orchestrate/orchestrator.hpp"
 
@@ -77,6 +78,7 @@ void Engine::applySandboxConfig() {
   if (sandboxNetwork_) config_.sandbox.network = *sandboxNetwork_;
   const SandboxConfig& want = config_.sandbox;
   if (!want.enabled) {
+    if (sandbox_) jobs_.stopAll();  // they run in the container that goes away
     sandbox_.reset();  // removes the container
     return;
   }
@@ -86,6 +88,7 @@ void Engine::applySandboxConfig() {
         have.extraArgs == want.extraArgs)
       return;
   }
+  jobs_.stopAll();  // what runs in the background was started in the old place
   sandbox_ = std::make_unique<ContainerSandbox>(want, root_);
 }
 
@@ -234,7 +237,11 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
   options.root = root_;
   options.maxSteps = config_.maxSteps;
   options.runner = sandbox_.get();
+  options.jobs = &jobs_;
   options.vision = vision;
+  options.autoCompact = config_.compaction.automatic;
+  options.compactAt = config_.compaction.threshold;
+  options.contextWindow = contextWindow(model);
   options.checkpoint = [this](const Session& s) {
     try {
       sessions_.save(s);
@@ -281,40 +288,20 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
   return outcome;
 }
 
-AgentOutcome Engine::compact(Session& session, const ModelRef& model, StreamListener& listener, const CancelToken& cancel) {
+std::int64_t Engine::contextWindow(const ModelRef& model) const {
+  if (const ProviderConfig* provider = config_.findProvider(model.provider))
+    if (const ModelConfig* mc = provider->findModel(model.model)) return mc->contextWindow;
+  return 0;
+}
+
+AgentOutcome Engine::compact(Session& session, const ModelRef& model, const CancelToken& cancel) {
   AgentOutcome outcome;
   try {
     auto client = clientFor(model);
-    ChatRequest request;
-    request.model = model.model;
-    request.messages.push_back(Message{Role::System, "You summarise coding sessions so that work can continue in a fresh context.", {}, {}, {}, {}});
-    // Flatten the history to plain text so no tool schema is required.
-    std::string transcript;
-    for (const auto& m : session.messages) {
-      transcript += "[" + std::string(roleName(m.role)) + "]\n";
-      if (!m.content.empty()) transcript += utf8::sanitize(m.content.substr(0, 6000)) + "\n";
-      for (const auto& c : m.toolCalls) transcript += "(called tool " + c.name + " with " + utf8::sanitize(c.arguments.substr(0, 500)) + ")\n";
-      transcript += "\n";
-    }
-    request.messages.push_back(Message{Role::User,
-                                       "Here is the conversation so far:\n\n" + transcript +
-                                           "\nWrite a detailed summary for continuing this work: the goal, what was done, "
-                                           "which files were touched and how, decisions made, and what remains to do.",
-                                       {}, {}, {}, {}});
-    ChatResult result = client->chat(request, listener, cancel);
-    if (str::trim(result.message.content).empty()) throw LlmError("the model returned an empty summary");
-    Message question;
-    question.role = Role::User;
-    question.content = "Summarise our session so far so we can continue with a fresh context.";
-    question.meta = Json::object().set("display", "Conversation compacted");
-    Message summary;
-    summary.role = Role::Assistant;
-    summary.content = result.message.content;
-    session.messages = {question, summary};
-    if (result.hasUsage) session.lastUsage = result.usage;
-    session.lastUsage.promptTokens = 0;
-    session.lastUsage.totalTokens = session.lastUsage.completionTokens;
-    session.updatedMs = nowMs();
+    CompactOptions options;
+    options.model = model.model;
+    options.contextWindow = contextWindow(model);
+    if (compactSession(*client, session, options, cancel) == 0) throw LlmError("there is nothing to compact yet");
     sessions_.save(session);
   } catch (const CancelledError&) {
     outcome.status = AgentOutcome::Status::Cancelled;

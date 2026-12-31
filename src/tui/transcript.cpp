@@ -36,10 +36,13 @@ void barPanel(Rows& rows, const std::vector<Line>& content, Color bar, const The
   if (padded) row(nullptr);
 }
 
+// The three tools that show a command and its output.
+bool shellTool(const std::string& tool) { return tool == "bash" || tool == "bash_output" || tool == "bash_stop"; }
+
 bool inlineTool(const Block& b) {
   if (b.kind != Block::Kind::Tool || b.status == Block::ToolStatus::Failed) return false;
   if (b.status == Block::ToolStatus::Running) return true;
-  return b.toolName != "bash" && b.diff.empty() && b.toolName != "todowrite";
+  return !shellTool(b.toolName) && b.diff.empty() && b.toolName != "todowrite";
 }
 
 std::vector<std::string> splitLinesTrimmed(const std::string& text) {
@@ -73,7 +76,7 @@ void renderTool(Rows& rows, const Block& b, int width, const Theme& theme, const
     return;
   }
 
-  if (b.toolName == "bash") {
+  if (shellTool(b.toolName)) {
     Rows inner;
     Line cmd("$ ", fgStyle(theme.primary));
     cmd.add(title, fgStyle(theme.text));
@@ -157,7 +160,7 @@ std::string toolIcon(const std::string& tool) {
   if (tool == "read" || tool == "list") return "→";
   if (tool == "edit" || tool == "write") return "←";
   if (tool == "glob" || tool == "grep") return "✱";
-  if (tool == "bash") return "$";
+  if (shellTool(tool)) return "$";
   if (tool == "todowrite" || tool == "todoread") return "☰";
   if (tool == "task") return "◈";
   return "⚙";
@@ -184,7 +187,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
   width = std::max(width, 12);
   const Style muted = fgStyle(theme.textMuted);
   bool thought = false, todos = false;
-  std::size_t reads = 0, commands = 0, searches = 0, tasks = 0, other = 0, failed = 0;
+  std::size_t reads = 0, commands = 0, checks = 0, searches = 0, tasks = 0, other = 0, failed = 0;
   std::vector<std::string> edited;
   const Block* running = nullptr;
   for (const Block* b : group) {
@@ -203,6 +206,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
       const std::string name = fs::path(b->title).filename().string();
       if (std::find(edited.begin(), edited.end(), name) == edited.end()) edited.push_back(name);
     } else if (t == "bash") ++commands;
+    else if (t == "bash_output" || t == "bash_stop") ++checks;
     else if (t == "glob" || t == "grep" || t == "list") ++searches;
     else if (t == "todowrite" || t == "todoread") todos = true;
     else if (t == "task") ++tasks;
@@ -215,6 +219,7 @@ Rows Transcript::renderActivity(const std::vector<const Block*>& group, int widt
   if (!edited.empty())
     parts.push_back("edited " + (edited.size() <= 3 ? joinList(edited) : plural(edited.size(), "file", "files")));
   if (commands) parts.push_back("ran " + plural(commands, "command", "commands"));
+  if (checks) parts.push_back("checked background commands");
   if (tasks) parts.push_back("ran " + plural(tasks, "sub-agent", "sub-agents"));
   if (other) parts.push_back("used " + plural(other, "other tool", "other tools"));
   if (todos) parts.push_back("updated the todo list");

@@ -1,5 +1,10 @@
 #include "agent/agent.hpp"
 
+#include <cstdio>
+
+#include "agent/compact.hpp"
+#include "tools/jobs.hpp"
+
 namespace hermit {
 
 namespace {
@@ -19,6 +24,17 @@ const char* kLengthNudge =
 // How often in a row a response that looks like a tool call the endpoint failed
 // to deliver is answered with the list of tools before it is taken as it is.
 constexpr int kMaxLostCallRecoveries = 2;
+
+// A compaction that did not get the history below the threshold must not be
+// followed by another one right away.
+constexpr int kStepsBetweenCompactions = 4;
+
+std::string tokenCount(std::int64_t tokens) {
+  char buf[32];
+  if (tokens >= 10000) std::snprintf(buf, sizeof buf, "%lldk", static_cast<long long>((tokens + 500) / 1000));
+  else std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(tokens));
+  return buf;
+}
 
 // A response without tool calls that is not a message either. Endpoints parse
 // the model's tool calls and some drop a call they cannot place (SGLang: a tool
@@ -78,6 +94,7 @@ class Agent::Subagents : public SubagentRunner {
     o.systemPrompt += std::string(o.systemPrompt.empty() ? "" : "\n\n") + "<role>\n" + kSubagentRole + "\n</role>";
     o.shouldStop = nullptr;
     o.pendingInput = nullptr;  // what the user sends goes to the agent they talk to
+    o.reportEndedJobs = false;  // and so does news about what runs in the background
     o.checkpoint = nullptr;  // sub-agent conversations are not persisted
     Session session = Session::create(options_.root.string());
     session.messages.push_back(Message{Role::User, prompt, {}, {}, {}, {}});
@@ -124,6 +141,7 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
   ctx.todos = &todos_;
   ctx.runner = options.runner;
   ctx.vision = options.vision;
+  ctx.jobs = options.jobs;
   ctx.cancel = cancel;
   Subagents subagents(*this, options, listener, cancel);
   ctx.subagents = &subagents;
@@ -152,7 +170,7 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
     result.output = "The tool '" + call.name + "' is disabled by the current permission settings.";
   } else if (argsValid) {
     try {
-      if (repeatCount >= 3) {
+      if (repeatCount >= 3 && !tool->repeatable()) {
         PermissionRequest loop;
         loop.permission = "doom_loop";
         loop.patterns = {call.name};
@@ -186,11 +204,63 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
   int repeats = 0;
   int lengthRecoveries = 0;
   int lostCallRecoveries = 0;
+  int sinceCompaction = kStepsBetweenCompactions;
+  bool canCompact = options.autoCompact;
+  bool overflowHandled = false;
+  // Summarises the older part of the history. False when that did not work
+  // out; the run then goes on with what it has. Throws CancelledError.
+  auto compact = [&](const std::string& why) {
+    listener.onNotice(why);
+    const std::size_t before = session.messages.size();
+    std::size_t replaced = 0;
+    CompactOptions c;
+    c.model = options.model;
+    c.contextWindow = options.contextWindow;
+    c.keepRecent = true;
+    try {
+      replaced = compactSession(client_, session, c, cancel);
+      if (replaced == 0) {
+        listener.onNotice("Nothing to compact: the recent messages alone fill the context");
+        return false;
+      }
+    } catch (const CancelledError&) {
+      throw;
+    } catch (const std::exception& e) {
+      if (cancel.cancelled()) throw CancelledError();
+      listener.onNotice(std::string("Compaction failed: ") + e.what());
+      return false;
+    }
+    sinceCompaction = 0;
+    listener.onNotice("Compacted: a summary replaces the first " + std::to_string(replaced) +
+                      " of " + std::to_string(before) + " messages");
+    checkpoint();
+    return true;
+  };
 
   for (int step = 0; step < options.maxSteps; ++step) {
     if (cancel.cancelled()) {
       outcome.status = AgentOutcome::Status::Cancelled;
       return outcome;
+    }
+    if (options.jobs && options.reportEndedJobs) {
+      // A background command that ended while nobody was reading it: the model
+      // would otherwise go on believing that its server is up.
+      const auto ended = options.jobs->takeEnded();
+      for (const auto& job : ended) {
+        const std::string how = job.info.stopped ? "was stopped by the user" : "ended with exit code " + std::to_string(job.info.exitCode);
+        Message note;
+        note.role = Role::User;
+        note.content = "[hermit] The background command " + job.info.id + " (`" + utf8::sanitize(job.info.command.substr(0, 300)) + "`) " + how + ".";
+        if (!str::trim(job.output).empty()) {
+          const std::string tail = job.output.size() > 4000 ? job.output.substr(job.output.size() - 4000) : job.output;
+          note.content += " Its last output:\n" + utf8::sanitize(tail);
+        }
+        const std::string notice = "Background command " + job.info.id + " " + how;
+        note.meta = Json::object().set("notice", notice);
+        session.messages.push_back(std::move(note));
+        listener.onNotice(notice);
+      }
+      if (!ended.empty()) checkpoint();
     }
     if (options.pendingInput) {
       std::vector<Message> input = options.pendingInput();
@@ -203,6 +273,18 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
         checkpoint();
       }
     }
+    if (canCompact && options.contextWindow > 0 && sinceCompaction >= kStepsBetweenCompactions &&
+        static_cast<double>(session.lastUsage.totalTokens) >= options.compactAt * static_cast<double>(options.contextWindow)) {
+      try {
+        canCompact = compact("Context " + std::to_string(session.lastUsage.totalTokens * 100 / options.contextWindow) + "% full (" +
+                             tokenCount(session.lastUsage.totalTokens) + " of " + tokenCount(options.contextWindow) +
+                             " tokens); compacting the conversation");
+      } catch (const CancelledError&) {
+        outcome.status = AgentOutcome::Status::Cancelled;
+        return outcome;
+      }
+    }
+    ++sinceCompaction;
     ChatRequest request;
     request.model = options.model;
     if (!options.systemPrompt.empty()) request.messages.push_back(Message{Role::System, options.systemPrompt, {}, {}, {}, {}});
@@ -218,12 +300,24 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
     } catch (const std::exception& e) {
       if (cancel.cancelled()) {
         outcome.status = AgentOutcome::Status::Cancelled;
-      } else {
-        outcome.status = AgentOutcome::Status::Failed;
-        outcome.error = e.what();
+        return outcome;
       }
+      // Too long for the endpoint, and nothing said so in advance (no context
+      // size configured, or usage not reported): compact once and ask again.
+      if (canCompact && !overflowHandled && looksLikeContextOverflow(e.what())) {
+        overflowHandled = true;
+        try {
+          if (compact("The request did not fit the model's context window; compacting the conversation")) continue;
+        } catch (const CancelledError&) {
+          outcome.status = AgentOutcome::Status::Cancelled;
+          return outcome;
+        }
+      }
+      outcome.status = AgentOutcome::Status::Failed;
+      outcome.error = e.what();
       return outcome;
     }
+    overflowHandled = false;
     if (result.hasUsage) {
       session.lastUsage = result.usage;
       listener.onUsage(result.usage);

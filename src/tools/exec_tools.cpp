@@ -3,6 +3,7 @@
 #include <regex>
 
 #include "core/process.hpp"
+#include "tools/jobs.hpp"
 #include "tools/schema.hpp"
 #include "tools/tool.hpp"
 
@@ -10,18 +11,77 @@ namespace hermit {
 
 namespace {
 
+// Long output for the model: the start and the larger, recent end.
+std::string clipOutput(std::string output) {
+  output = utf8::sanitize(output);
+  constexpr std::size_t kHead = 16 * 1024, kTail = 32 * 1024;
+  if (output.size() > kHead + kTail) {
+    const std::size_t omitted = output.size() - kHead - kTail;
+    output = output.substr(0, kHead) + "\n\n… [" + std::to_string(omitted) + " bytes omitted] …\n\n" + output.substr(output.size() - kTail);
+    output = utf8::sanitize(output);
+  }
+  return output;
+}
+
+std::string seconds(std::int64_t ms) {
+  const std::int64_t s = std::max<std::int64_t>(0, ms) / 1000;
+  return s < 120 ? std::to_string(s) + "s" : std::to_string(s / 60) + "m";
+}
+
+// "bg1 is still running (started 40s ago)." / "bg1 ended with exit code 1 after 3s."
+std::string jobStatus(const JobInfo& job) {
+  if (job.running) return job.id + " is still running (started " + seconds(nowMs() - job.startedMs) + " ago).";
+  const std::string after = " after " + seconds(job.endedMs - job.startedMs) + ".";
+  if (job.stopped) return job.id + " was stopped" + after;
+  return job.id + " ended with exit code " + std::to_string(job.exitCode) + after;
+}
+
+// What a reading of a background command looks like to the model.
+ToolResult jobResult(const BackgroundJobs::Reading& reading) {
+  ToolResult result;
+  const JobInfo& job = reading.info;
+  result.title = job.id + " · " + (job.running ? "running" : job.stopped ? "stopped" : "exit " + std::to_string(job.exitCode));
+  result.output = jobStatus(job);
+  if (reading.output.empty()) {
+    result.output += "\n(no new output)";
+  } else {
+    result.output += " New output:\n";
+    if (reading.skipped) result.output += "[" + std::to_string(reading.skipped) + " bytes of older output were dropped]\n";
+    result.output += clipOutput(reading.output);
+  }
+  result.isError = !job.running && !job.stopped && job.exitCode != 0;
+  result.meta = Json::object().set("job", job.id);
+  return result;
+}
+
+BackgroundJobs& jobsOf(ToolContext& ctx) {
+  if (!ctx.jobs) throw ToolError("background commands are not available here");
+  return *ctx.jobs;
+}
+
+BackgroundJobs::Reading requireJob(std::optional<BackgroundJobs::Reading> reading, const std::string& id, BackgroundJobs& jobs) {
+  if (reading) return std::move(*reading);
+  std::string known;
+  for (const auto& job : jobs.list()) known += (known.empty() ? "" : ", ") + job.id + (job.running ? " (running)" : " (ended)");
+  throw ToolError("there is no background command '" + id + "'. " + (known.empty() ? "None was started in this session." : "Known: " + known + "."));
+}
+
 class BashTool : public Tool {
  public:
   std::string name() const override { return "bash"; }
   std::string description() const override {
     return "Run a shell command with /bin/sh in the project root (or `workdir`). Output of stdout and stderr is returned "
            "together. Commands run non-interactively with no stdin; avoid commands that wait for input. "
-           "Use the dedicated read/edit/grep/glob tools instead of cat/sed/grep/find when possible.";
+           "Use the dedicated read/edit/grep/glob tools instead of cat/sed/grep/find when possible. "
+           "A command that does not end by itself or takes long (a server, a watcher, a long build or test run) must "
+           "be started with `background` set to true: the call returns at once with an id, the command keeps "
+           "running, and you read its output with bash_output and end it with bash_stop.";
   }
   Json parameters() const override {
     return schema::object({{"command", schema::prop("string", "The command line to execute")},
                            {"description", schema::prop("string", "Short description of what the command does")},
-                           {"timeout", schema::prop("integer", "Timeout in milliseconds (default 120000, max 600000)")},
+                           {"timeout", schema::prop("integer", "Timeout in milliseconds (default 120000, max 600000); not used in the background")},
+                           {"background", schema::prop("boolean", "Start the command and return immediately instead of waiting for it to end")},
                            {"workdir", schema::prop("string", "Directory to run in (default: project root)")}},
                           {"command"});
   }
@@ -61,6 +121,30 @@ class BashTool : public Tool {
       }
       ctx.permissions->authorize(req);
     }
+    if (args["background"].asBool(false)) {
+      BackgroundJobs& jobs = jobsOf(ctx);
+      std::string id;
+      try {
+        id = jobs.start(command, args["description"].asString(), cwd, ctx.runner);
+      } catch (const std::runtime_error& e) {
+        throw ToolError(e.what());
+      }
+      // A moment for what fails at once (a typo, a port in use) to show.
+      const auto first = jobs.read(id, 1000, ctx.cancel);
+      ToolResult result;
+      result.title = command;
+      result.meta = Json::object().set("job", id);
+      const std::string output = first ? clipOutput(first->output) : std::string();
+      if (first && !first->info.running) {
+        result.output = output + "\n[exit code " + std::to_string(first->info.exitCode) + "]\n[the command ended right away: nothing is running in the background]";
+        result.isError = first->info.exitCode != 0;
+        return result;
+      }
+      result.output = "Started in the background as " + id + ". It keeps running while you go on. Read its output with "
+                      "bash_output (id \"" + id + "\"), end it with bash_stop.";
+      if (!str::trim(output).empty()) result.output += "\nOutput so far:\n" + output;
+      return result;
+    }
     const int timeoutMs = static_cast<int>(std::clamp<std::int64_t>(args["timeout"].asInt(120000), 1000, 600000));
     ProcessResult pr;
     if (ctx.runner) {
@@ -74,13 +158,7 @@ class BashTool : public Tool {
     }
     if (pr.cancelled) throw CancelledError();
 
-    std::string output = utf8::sanitize(pr.output);
-    constexpr std::size_t kHead = 16 * 1024, kTail = 32 * 1024;
-    if (output.size() > kHead + kTail) {
-      const std::size_t omitted = output.size() - kHead - kTail;
-      output = output.substr(0, kHead) + "\n\n… [" + std::to_string(omitted) + " bytes omitted] …\n\n" + output.substr(output.size() - kTail);
-      output = utf8::sanitize(output);
-    }
+    std::string output = clipOutput(pr.output);
     if (pr.truncated) output += "\n[output truncated at 1 MB]";
     if (pr.timedOut) output += "\n[command timed out after " + std::to_string(timeoutMs / 1000) + "s and was terminated]";
     else if (pr.exitCode != 0) output += "\n[exit code " + std::to_string(pr.exitCode) + "]";
@@ -90,6 +168,52 @@ class BashTool : public Tool {
     result.output = std::move(output);
     result.isError = pr.timedOut || pr.exitCode != 0;
     return result;
+  }
+};
+
+class BashOutputTool : public Tool {
+ public:
+  std::string name() const override { return "bash_output"; }
+  std::string permission() const override { return "bash"; }
+  bool repeatable() const override { return true; }
+  std::string description() const override {
+    return "Read what a background command (started by bash with `background`: true) has printed since you last read "
+           "it, and whether it is still running. To wait for a command that should end (a build, a test run), set "
+           "`wait` instead of calling this over and over.";
+  }
+  Json parameters() const override {
+    return schema::object({{"id", schema::prop("string", "Id of the background command, e.g. \"bg1\"")},
+                           {"wait", schema::prop("integer", "Seconds to wait for the command to end before answering (default 0, max 300)")}},
+                          {"id"});
+  }
+  std::string summarize(const Json& args, const ToolContext&) const override { return args["id"].asString(); }
+
+  ToolResult execute(const Json& args, ToolContext& ctx) override {
+    const std::string id = stringArg(args, {"id"});
+    BackgroundJobs& jobs = jobsOf(ctx);
+    const int waitMs = static_cast<int>(std::clamp<std::int64_t>(args["wait"].asInt(0), 0, 300)) * 1000;
+    auto reading = jobs.read(id, waitMs, ctx.cancel);
+    if (ctx.cancel.cancelled()) throw CancelledError();
+    return jobResult(requireJob(std::move(reading), id, jobs));
+  }
+};
+
+class BashStopTool : public Tool {
+ public:
+  std::string name() const override { return "bash_stop"; }
+  std::string permission() const override { return "bash"; }
+  std::string description() const override {
+    return "End a background command (started by bash with `background`: true) and everything it started. Returns its last output.";
+  }
+  Json parameters() const override {
+    return schema::object({{"id", schema::prop("string", "Id of the background command, e.g. \"bg1\"")}}, {"id"});
+  }
+  std::string summarize(const Json& args, const ToolContext&) const override { return args["id"].asString(); }
+
+  ToolResult execute(const Json& args, ToolContext& ctx) override {
+    const std::string id = stringArg(args, {"id"});
+    BackgroundJobs& jobs = jobsOf(ctx);
+    return jobResult(requireJob(jobs.stop(id), id, jobs));
   }
 };
 
@@ -257,6 +381,8 @@ class GrepTool : public Tool {
 }  // namespace
 
 std::unique_ptr<Tool> makeBashTool() { return std::make_unique<BashTool>(); }
+std::unique_ptr<Tool> makeBashOutputTool() { return std::make_unique<BashOutputTool>(); }
+std::unique_ptr<Tool> makeBashStopTool() { return std::make_unique<BashStopTool>(); }
 std::unique_ptr<Tool> makeGlobTool() { return std::make_unique<GlobTool>(); }
 std::unique_ptr<Tool> makeGrepTool() { return std::make_unique<GrepTool>(); }
 

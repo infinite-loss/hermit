@@ -63,6 +63,12 @@ struct OrchestrateConfig {
   int maxPlanSteps = 6;
 };
 
+// What happens when the context window of the model fills up.
+struct CompactionConfig {
+  bool automatic = true;   // "auto": summarise the older history during a run
+  double threshold = 0.8;  // share of the model's contextWindow at which that happens
+};
+
 struct McpServerConfig {
   std::string id;
   bool remote = false;                // false: local subprocess (stdio)
@@ -97,6 +103,7 @@ struct Config {
   std::vector<McpServerConfig> mcp;
   SandboxConfig sandbox;
   OrchestrateConfig orchestrate;
+  CompactionConfig compaction;
   RemoteConfig remote;
   std::vector<std::string> warnings;
 

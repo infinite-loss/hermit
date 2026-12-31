@@ -75,6 +75,7 @@ class FakeLlm : public LlmClient {
     if (script.empty()) throw LlmError("script exhausted");
     ChatResult r = script.front();
     script.pop_front();
+    if (r.finishReason == "error") throw LlmError(r.message.content);
     if (!r.message.content.empty()) listener.onTextDelta(r.message.content);
     return r;
   }
@@ -85,6 +86,18 @@ class FakeLlm : public LlmClient {
     r.message.role = Role::Assistant;
     r.message.content = content;
     r.finishReason = "stop";
+    return r;
+  }
+  // A request that the endpoint refuses with this message.
+  static ChatResult error(const std::string& message) {
+    ChatResult r = text(message);
+    r.finishReason = "error";
+    return r;
+  }
+  // Reports that the response brought the conversation to `totalTokens`.
+  static ChatResult used(ChatResult r, std::int64_t totalTokens) {
+    r.usage = Usage{totalTokens - 10, 10, totalTokens};
+    r.hasUsage = true;
     return r;
   }
   static ChatResult call(const std::string& tool, const std::string& args, const std::string& id = "call_1") {

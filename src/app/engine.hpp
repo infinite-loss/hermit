@@ -12,6 +12,7 @@
 #include "net/transport.hpp"
 #include "permission/permission.hpp"
 #include "session/session.hpp"
+#include "tools/jobs.hpp"
 #include "tools/tool.hpp"
 
 namespace hermit {
@@ -46,6 +47,9 @@ class Engine {
   ToolRegistry& tools() { return tools_; }
   PermissionService& permissions() { return permissions_; }
   TodoList& todos() { return todos_; }
+  // Commands the model started in the background. They belong to the open
+  // session: stop them (stopAll) when another one is opened.
+  BackgroundJobs& jobs() { return jobs_; }
   McpManager& mcp() { return mcp_; }
   // Starts connecting the configured MCP servers in the background.
   void startMcp();
@@ -70,8 +74,11 @@ class Engine {
   AgentOutcome run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
                    AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments = {},
                    const InputSource& followUps = nullptr);
-  // Replaces the history with a model-written summary.
-  AgentOutcome compact(Session& session, const ModelRef& model, StreamListener& listener, const CancelToken& cancel);
+  // Replaces the history with a model-written summary. Runs do this by
+  // themselves when the context fills up (config "compaction").
+  AgentOutcome compact(Session& session, const ModelRef& model, const CancelToken& cancel);
+  // The configured context size of the model in tokens, 0 if unknown.
+  std::int64_t contextWindow(const ModelRef& model) const;
   // Takes the provider by value semantics so it can run on a background thread.
   std::vector<std::string> fetchModels(const ProviderConfig& provider, const CancelToken& cancel) const;
 
@@ -97,6 +104,7 @@ class Engine {
   bool mcpStarted_ = false;
   std::optional<bool> sandboxEnabled_, sandboxNetwork_;
   std::unique_ptr<ContainerSandbox> sandbox_;
+  BackgroundJobs jobs_;  // after the sandbox its commands may run in: stops first
   McpManager mcp_;  // last: stops before the registry it feeds goes away
 };
 

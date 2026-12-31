@@ -101,6 +101,8 @@ ToolRegistry ToolRegistry::withBuiltins() {
   r.add(makeWriteTool());
   r.add(makeEditTool());
   r.add(makeBashTool());
+  r.add(makeBashOutputTool());
+  r.add(makeBashStopTool());
   r.add(makeGlobTool());
   r.add(makeGrepTool());
   r.add(makeListTool());

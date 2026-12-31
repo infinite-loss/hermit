@@ -70,6 +70,7 @@ programs, make hermit contact other servers, or open the web interface to everyo
   "mouse": true,                                // wheel scrolling (hold shift to select text)
   "remote": { "port": 9500 },                   // web UI, see "Remote control" (user config only)
   "maxSteps": 500,                              // tool round-trips per prompt
+  "compaction": { "auto": true, "threshold": 0.8 }, // summarise old history at 80% of contextWindow (see "Long runs")
   "instructions": ["docs/CONVENTIONS.md"],      // extra rule files, in addition to AGENTS.md
 
   "provider": {
@@ -79,7 +80,7 @@ programs, make hermit contact other servers, or open the web interface to everyo
       "models": {
         "qwen2.5-coder:14b": {
           "name": "Qwen Coder 14b",
-          "contextWindow": 32768,               // enables the context % in the header
+          "contextWindow": 32768,               // context % in the header, and when to compact
           "vision": true,                       // the model accepts images (default false)
           "permission": { "bash": "ask" }       // this model must ask before running commands
         }
@@ -128,7 +129,7 @@ defaults → `permission` → agent → model → "always" approvals of the sess
 |----------------------|-----------------------------------------|-------------------------|
 | `read`               | file path (relative and absolute)       | read, artifact (files it shows) |
 | `edit`               | file path                               | write, edit             |
-| `bash`               | each command of the command line        | bash                    |
+| `bash`               | each command of the command line        | bash (bash_output and bash_stop are offered with it) |
 | `glob` `grep` `list` | search directory                        | glob, grep, list        |
 | `todo`               | —                                       | todowrite, todoread     |
 | `task`               | —                                       | task (sub-agents)       |
@@ -227,6 +228,29 @@ mode (eigen3, spdlog, cxxopts, libuv, curl, openssl, cpp-httplib, yaml-cpp, nloh
 `-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE`); and numpy, scipy and pillow in a venv at `/opt/venv`, first on
 `PATH`. Build it once with `hermit sandbox build` (network is used for the build only). `hermit sandbox shell`
 opens an interactive shell in a container configured exactly like the agent's.
+
+### Long runs
+
+**Background commands.** `bash` waits for its command and gives up after ten minutes at most, which does not
+suit a dev server, a file watcher or a long build. For those the model sets `"background": true`: the call
+returns at once with an id (`bg1`), the command keeps running, and the model reads what it printed with
+`bash_output` (optionally waiting for it to end) and ends it with `bash_stop`.
+
+- A command that fails right away (a typo, a port in use) is reported as an ordinary failed command.
+- If one ends while the model is not looking, or you stop it, the model is told with its next request.
+- `/jobs` (`ctrl+x j`, or the `◌ 1 in background` chip in the web interface) lists them; `enter` stops one,
+  with everything it started.
+- They go through the same `bash` permission rules, run in the sandbox when it is on, and belong to the
+  session: they are stopped when you open another session, and when hermit exits (so after `hermit run`).
+  At most 8 run at a time; the last megabyte of output of each is kept.
+
+**Automatic compaction.** When a response brings the conversation to 80% of the model's `contextWindow`, hermit
+has the model summarise the older part of the history and the run goes on from the summary plus its most
+recent steps, which stay as they are. Without a `contextWindow` in the config there is nothing to measure
+against; hermit then compacts once when the endpoint refuses a request as too long, and asks again.
+`"compaction": { "auto": false }` turns it off, `"threshold"` moves the point. `/compact` still does it by
+hand between runs. The sub-agents of the `task` tool compact their own history the same way; the roles of the
+orchestrate agent do not.
 
 ### Remote control
 
@@ -392,11 +416,11 @@ files listed in `instructions`. `/init` asks the model to write one.
 | `esc` `esc`, `ctrl+c`       | interrupt the agent                            |
 | `ctrl+c`                    | clear input; quit when empty and idle          |
 | `ctrl+p`                    | command palette                                |
-| `ctrl+x` then `n l m a t c d e h q` | new, sessions, models, agents, themes, compact, details, export, help, quit |
+| `ctrl+x` then `n l m a t c d e j h q` | new, sessions, models, agents, themes, compact, details, export, jobs, help, quit |
 | `pgup` / `pgdn`, wheel      | scroll the conversation                        |
 | `↑` / `↓`                   | prompt history (at first / last line)          |
 | `@`                         | fuzzy file mention; the file is attached       |
-| `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /themes /compact /details /thinking /export /init /reload /help /exit` (`/quit`, `/q`) |
+| `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /jobs /themes /compact /details /thinking /export /init /reload /help /exit` (`/quit`, `/q`) |
 | `ctrl+a e k u w`, `alt+b f d` | line editing                                 |
 
 A message you send while the agent is working does not wait for the run to end and does not interrupt it: it
@@ -439,13 +463,14 @@ src/net          Url, Transport (Strategy) + TransportFactory (Abstract Factory)
 src/llm          LlmClient interface, OpenAiClient, StreamAccumulator
 src/config       layered config loader
 src/permission   Ruleset, PermissionService, PermissionPrompter (interface implemented by the UI)
-src/tools        Tool (Command) + ToolRegistry; read, write, edit, bash, glob, grep, list, todo*, task
+src/tools        Tool (Command) + ToolRegistry; read, write, edit, bash, glob, grep, list, todo*, task;
+                 BackgroundJobs (commands the model leaves running)
 src/mcp          McpTransport (Strategy: stdio subprocess / Streamable HTTP), McpClient (dual-era protocol),
                  McpManager + McpTool (Adapter into the ToolRegistry)
 src/session      Session, SessionStore (Repository)
 src/sandbox      CommandRunner (Strategy): HostRunner, ContainerSandbox (docker/podman exec into one container)
 src/orchestrate  GitSnapshots (invisible tree checkpoints), Orchestrator (plan / implement / verify / review)
-src/agent        Agent loop, AgentListener (Observer)
+src/agent        Agent loop, AgentListener (Observer); compaction of the history
 src/app          Engine (Facade used by the TUI, the web interface and `hermit run`)
 src/remote       RemoteApp (the web interface's server side: state, event stream, JSON API), ArtifactStore and
                  the artifact tool; src/remote/web is the page (plain HTML/CSS/JS, embedded in the binary)

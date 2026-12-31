@@ -123,7 +123,7 @@ function copyText(text, button) {
 
 // ------------------------------------------------------------------ state
 
-const S = { config: null, state: null, items: [], artifacts: [], history: [], mcp: [], skew: 0, connected: false };
+const S = { config: null, state: null, items: [], artifacts: [], history: [], mcp: [], jobs: [], skew: 0, connected: false };
 const UI = {
   theme: store.get('theme', ''),
   details: Math.min(2, Math.max(0, parseInt(store.get('details', '0'), 10) || 0)),
@@ -146,7 +146,7 @@ const el = {
 };
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const ICONS = { read: '→', list: '→', edit: '←', write: '←', glob: '✱', grep: '✱', bash: '$', todowrite: '☰', todoread: '☰', task: '◈', artifact: '◫' };
+const ICONS = { read: '→', list: '→', edit: '←', write: '←', glob: '✱', grep: '✱', bash: '$', bash_output: '$', bash_stop: '$', todowrite: '☰', todoread: '☰', task: '◈', artifact: '◫' };
 const AGENT_COLORS = ['--secondary', '--accent', '--success', '--warning', '--info', '--primary'];
 const THEMES = ['hermit', 'tokyonight', 'gruvbox', 'catppuccin', 'nord', 'paper'];
 const TYPE_ICONS = { image: '▨', svg: '▨', html: '◫', markdown: '¶', code: '≡', text: '≡' };
@@ -585,7 +585,7 @@ function toolNode(it) {
     if (lines.length) node.append(outputBlock(lines, full ? 200 : 6, false));
     return node;
   }
-  if (it.tool === 'bash') {
+  if (it.tool === 'bash' || it.tool === 'bash_output' || it.tool === 'bash_stop') {
     let lines = splitLines(it.output);
     if (lines.length === 1 && lines[0] === '(no output)') lines = [];
     node.append(outputBlock(lines, full ? 2000 : 10, true, h('div', { class: 'cmd', text: String(it.title || '') })));
@@ -672,7 +672,7 @@ function renderItem(it) {
 }
 
 function summarize(items) {
-  let thought = false, todos = false, reads = 0, commands = 0, searches = 0, tasks = 0, other = 0, failed = 0, running = null;
+  let thought = false, todos = false, reads = 0, commands = 0, checks = 0, searches = 0, tasks = 0, other = 0, failed = 0, running = null;
   const edited = [];
   for (const it of items) {
     if (it.kind === 'reasoning') { thought = thought || !!String(it.text || '').trim(); continue; }
@@ -684,6 +684,7 @@ function summarize(items) {
       const name = String(it.title || '').split('/').pop();
       if (!edited.includes(name)) edited.push(name);
     } else if (t === 'bash') commands++;
+    else if (t === 'bash_output' || t === 'bash_stop') checks++;
     else if (t === 'glob' || t === 'grep' || t === 'list') searches++;
     else if (t === 'todowrite' || t === 'todoread') todos = true;
     else if (t === 'task') tasks++;
@@ -695,6 +696,7 @@ function summarize(items) {
   if (searches) parts.push('searched ' + plural(searches, 'time', 'times'));
   if (edited.length) parts.push('edited ' + (edited.length <= 3 ? edited.join(', ') : plural(edited.length, 'file', 'files')));
   if (commands) parts.push('ran ' + plural(commands, 'command', 'commands'));
+  if (checks) parts.push('checked background commands');
   if (tasks) parts.push('ran ' + plural(tasks, 'sub-agent', 'sub-agents'));
   if (other) parts.push('used ' + plural(other, 'other tool', 'other tools'));
   if (todos) parts.push('updated the todo list');
@@ -853,11 +855,15 @@ function renderConfig() {
   if (!UI.theme) applyTheme(c.theme);
 }
 
+function duration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+}
+
 function elapsed() {
   const st = S.state;
   if (!st || !st.busy || !st.startedMs) return '';
-  const s = Math.max(0, Math.floor((Date.now() - S.skew - st.startedMs) / 1000));
-  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+  return duration(Date.now() - S.skew - st.startedMs);
 }
 
 function renderRunStatus() {
@@ -1299,6 +1305,35 @@ async function openPermissions() {
   });
 }
 
+// ------------------------------------------------------ background commands
+
+function renderJobsButton() {
+  const running = S.jobs.filter((j) => j.running).length;
+  const button = $('btn-jobs');
+  button.hidden = !running;
+  button.textContent = '◌ ' + running + ' in background';
+}
+
+function openJobs() {
+  if (!S.jobs.length) {
+    toast('Nothing runs in the background. The model starts such commands (servers, long builds) by itself.');
+    return;
+  }
+  const now = Date.now() - S.skew;
+  const items = S.jobs.map((j) => ({
+    label: j.id + '  ' + j.command.replace(/\s+/g, ' '),
+    hint: j.running ? 'running ' + duration(now - j.startedMs) + ' · stop' : j.stopped ? 'stopped' : 'exit ' + j.exitCode,
+    hintClass: j.running ? 'ask' : '',
+    group: j.running ? 'running' : 'ended',
+    fixed: !j.running,
+    id: j.id,
+  }));
+  openPicker({
+    title: 'Background commands', items, footer: '↑ ↓ select · enter stops the command · esc close',
+    onPick: (item) => act(api.post('/api/job/stop', { id: item.id }).then(() => toast('Stopped ' + item.id + '; the model is told with its next step'))),
+  });
+}
+
 function openMcp() {
   if (!S.mcp.length) {
     toast('No MCP servers configured. Add an "mcp" section to hermit.json');
@@ -1356,6 +1391,7 @@ const COMMANDS = [
   { name: 'connect', desc: 'Add an OpenAI-compatible endpoint', run: openConnect },
   { name: 'permissions', desc: 'Show the effective permission rules', run: openPermissions },
   { name: 'mcp', desc: 'Show MCP servers and their tools', run: openMcp },
+  { name: 'jobs', desc: 'Show and stop commands running in the background', run: openJobs },
   { name: 'themes', desc: 'Change the color theme', run: openThemes },
   { name: 'artifacts', desc: 'Open the artifact panel', run: () => {
     if (!S.artifacts.length) toast('Nothing has been shown yet. Ask the model to show you an image, a page or a file.');
@@ -1655,6 +1691,7 @@ $('btn-model').addEventListener('click', openModels);
 $('btn-sidebar').addEventListener('click', () => toggleSidebar());
 $('scrim').addEventListener('click', () => toggleSidebar(false));
 $('btn-new').addEventListener('click', () => { findCommand('new').run(); if (!wide()) toggleSidebar(false); });
+$('btn-jobs').addEventListener('click', openJobs);
 $('btn-artifacts').addEventListener('click', () => (UI.artifact ? closeArtifact() : findCommand('artifacts').run()));
 
 // The view follows the end of the conversation until the reader scrolls up. Only a move
@@ -1746,6 +1783,7 @@ function onSnapshot(snap) {
   S.artifacts = snap.artifacts;
   S.history = snap.history || [];
   S.mcp = snap.mcp || [];
+  S.jobs = snap.jobs || [];
   const sameSession = S.state && S.state.session.id === snap.state.session.id;
   S.state = snap.state;
   S.skew = Date.now() - snap.state.nowMs;
@@ -1754,6 +1792,7 @@ function onSnapshot(snap) {
   rebuildTranscript();
   renderState();
   renderArtifactsButton();
+  renderJobsButton();
   if (UI.artifact && (!sameSession || !S.artifacts.some((a) => a.id === UI.artifact.id))) closeArtifact();
   else if (UI.artifact) { artifactBodyKey = ''; renderArtifactPanel(); }
   UI.stick = true;
@@ -1795,6 +1834,10 @@ function handle(event) {
       if (fresh.length) toast((fresh.length === 1 ? 'MCP server' : 'MCP servers') + ' failed to connect: ' + fresh.join(', ') + '. See /mcp', 'warning');
       break;
     }
+    case 'jobs':
+      S.jobs = event.jobs;
+      renderJobsButton();
+      break;
     case 'toast': toast(event.text, event.level); break;
     case 'sessions': if (el.app.classList.contains('with-sidebar')) loadSessions(); break;
     default: break;

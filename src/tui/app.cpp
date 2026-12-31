@@ -85,11 +85,13 @@ App::App(Engine& engine, AppOptions options)
   session_ = Session::create(engine_.root().string());
   pickInitialModel();
   engine_.mcp().setOnChange([this] { post([this] { onMcpChanged(); }); });
+  engine_.jobs().setOnChange([this] { post([] {}); });  // redraw: the footer counts them
   engine_.startMcp();
 }
 
 App::~App() {
   engine_.mcp().setOnChange(nullptr);
+  engine_.jobs().setOnChange(nullptr);
   engine_.permissions().setPrompter(nullptr);
   cancel_.cancel();
   shutdown_.cancel();
@@ -576,6 +578,7 @@ void App::registerCommands() {
       {"connect", "Add an OpenAI-compatible endpoint", 0, true, [this] { startConnect(); }},
       {"permissions", "Show the effective permission rules", 0, false, [this] { openPermissionsDialog(); }},
       {"mcp", "Show MCP servers and their tools", 0, false, [this] { openMcpDialog(); }},
+      {"jobs", "Show and stop commands running in the background", U'j', false, [this] { openJobsDialog(); }},
       {"themes", "Change the color theme", U't', false, [this] { openThemeDialog(); }},
       {"compact", "Summarise the session to free up context", U'c', true, [this] { compact(); }},
       {"details", "Cycle activity view: summary / tool calls / full output", U'd', false,
@@ -740,6 +743,7 @@ void App::newSession() {
     std::lock_guard lock(queuedMutex_);
     queued_.clear();
   }
+  engine_.jobs().stopAll();
   engine_.permissions().clearApprovals();
   engine_.todos().set({});
 }
@@ -753,6 +757,7 @@ void App::openSession(const std::string& id) {
   session_ = std::move(*loaded);
   title_ = session_.title;
   usage_ = session_.lastUsage;
+  engine_.jobs().stopAll();
   engine_.permissions().clearApprovals();
   engine_.todos().set({});
   const auto& agents = engine_.config().agents;
@@ -938,6 +943,31 @@ void App::onMcpChanged() {
   if (fresh) toast(std::string(count == 1 ? "MCP server" : "MCP servers") + " failed to connect: " + failed + ". See /mcp", theme_->warning);
 }
 
+void App::openJobsDialog() {
+  const auto jobs = engine_.jobs().list();
+  if (jobs.empty()) {
+    toast("Nothing runs in the background. The model starts such commands (servers, long builds) by itself.");
+    return;
+  }
+  std::vector<SelectItem> items;
+  for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+    const std::string command = str::replaceAll(str::sanitizeForDisplay(it->command), "\n", " ");
+    char took[32];
+    std::snprintf(took, sizeof took, "%llds", static_cast<long long>(((it->running ? nowMs() : it->endedMs) - it->startedMs) / 1000));
+    const std::string state = it->running ? std::string("running ") + took : it->stopped ? "stopped" : "exit " + std::to_string(it->exitCode);
+    items.push_back({it->id + "  " + command, state, it->running ? "running" : "ended", it->id, !it->running});
+  }
+  auto dialog = std::make_unique<SelectDialog>("Background commands", items, [this](const SelectItem& item) {
+    // Off the UI thread: ending a process group can take a moment.
+    background_.emplace_back([this, id = item.value] {
+      const bool stopped = engine_.jobs().stopByUser(id);
+      post([this, id, stopped] { toast(stopped ? "Stopped " + id + "; the model is told with its next step" : id + " had already ended"); });
+    });
+  });
+  dialog->setFooter("↑/↓ select · enter stops the command · esc close");
+  dialogs_.push_back(std::move(dialog));
+}
+
 void App::openMcpDialog() {
   const auto statuses = engine_.mcp().statuses();
   if (statuses.empty()) {
@@ -1026,11 +1056,7 @@ void App::compact() {
   const CancelToken cancel = cancel_;
   const ModelRef model = effectiveModel();
   worker_ = std::thread([this, model, cancel] {
-    struct Quiet : StreamListener {
-      void onTextDelta(std::string_view) override {}
-      void onReasoningDelta(std::string_view) override {}
-    } quiet;
-    AgentOutcome outcome = engine_.compact(session_, model, quiet, cancel);
+    AgentOutcome outcome = engine_.compact(session_, model, cancel);
     post([this, outcome] { finishRun(outcome); });
   });
 }

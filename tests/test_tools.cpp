@@ -1,5 +1,8 @@
+#include <thread>
+
 #include "fakes.hpp"
 #include "test.hpp"
+#include "tools/jobs.hpp"
 #include "tools/tool.hpp"
 
 using namespace hermit;
@@ -36,7 +39,7 @@ struct Fixture {
 
 TEST(registry_exposes_builtin_tools_with_schemas) {
   ToolRegistry r = ToolRegistry::withBuiltins();
-  for (const char* name : {"read", "write", "edit", "bash", "glob", "grep", "list", "todowrite", "todoread", "task"}) {
+  for (const char* name : {"read", "write", "edit", "bash", "bash_output", "bash_stop", "glob", "grep", "list", "todowrite", "todoread", "task"}) {
     Tool* t = r.find(name);
     CHECK(t != nullptr);
     if (!t) continue;
@@ -45,11 +48,14 @@ TEST(registry_exposes_builtin_tools_with_schemas) {
     CHECK(t->parameters()["properties"].isObject());
   }
   CHECK(r.find("webfetch") == nullptr);  // no network tools by design
-  CHECK_EQ(r.specs(Ruleset::defaults()).size(), std::size_t(10));
+  CHECK_EQ(r.specs(Ruleset::defaults()).size(), std::size_t(12));
   Ruleset plan = Ruleset::defaults();
   plan.append(Ruleset::fromJson(Json::parse(R"({"edit": "deny"})")));
   auto specs = plan.rules().empty() ? std::vector<ToolSpec>{} : r.specs(plan);
-  CHECK_EQ(specs.size(), std::size_t(8));  // write + edit hidden
+  CHECK_EQ(specs.size(), std::size_t(10));  // write + edit hidden
+  Ruleset noShell = Ruleset::defaults();
+  noShell.append(Ruleset::fromJson(Json::parse(R"({"bash": "deny"})")));
+  CHECK_EQ(r.specs(noShell).size(), std::size_t(9));  // bash and its two companions
 }
 
 TEST(read_tool_numbers_lines_and_pages) {
@@ -161,6 +167,121 @@ TEST(full_paths_inside_the_project_are_not_external) {
     check(f, links.path() / "proj");
     check(f, f.tmp.path());
   }
+}
+
+TEST(background_jobs_run_until_they_end_or_are_stopped) {
+  test::TempDir tmp;
+  BackgroundJobs jobs;
+  int changes = 0;
+  std::mutex m;
+  jobs.setOnChange([&] {
+    std::lock_guard lock(m);
+    ++changes;
+  });
+  // Output arrives while it runs; reading returns what is new each time.
+  const std::string id = jobs.start("echo one; sleep 0.3; echo two; exit 3", "count", tmp.path(), nullptr);
+  CHECK_EQ(id, std::string("bg1"));
+  auto first = jobs.read(id, 150, CancelToken());
+  CHECK(first.has_value());
+  CHECK(first->info.running);
+  CHECK_EQ(first->output, std::string("one\n"));
+  CHECK(jobs.takeEnded().empty());
+  auto second = jobs.read(id, 5000, CancelToken());  // waits for the end, not for the full time
+  CHECK(!second->info.running);
+  CHECK(!second->info.stopped);
+  CHECK_EQ(second->info.exitCode, 3);
+  CHECK_EQ(second->output, std::string("two\n"));
+  CHECK(second->info.endedMs - second->info.startedMs < 3000);
+  CHECK(jobs.takeEnded().empty());  // its end was just read
+  CHECK(!jobs.read("bg9", 0, CancelToken()).has_value());
+
+  // One that never ends by itself: stopping it takes its children along.
+  const fs::path marker = tmp.path() / "alive";
+  const std::string server = jobs.start("(while true; do touch alive; sleep 0.05; done) & echo started; wait", "", tmp.path(), nullptr);
+  CHECK_EQ(jobs.read(server, 200, CancelToken())->output, std::string("started\n"));
+  CHECK_EQ(jobs.runningCount(), std::size_t(1));
+  auto stopped = jobs.stop(server);
+  CHECK(stopped.has_value() && !stopped->info.running && stopped->info.stopped);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  fs::remove(marker);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK(!fs::exists(marker));  // nothing is left to recreate it
+  CHECK(jobs.takeEnded().empty());
+
+  // What ends unobserved, or is stopped by the user, is reported once.
+  const std::string quick = jobs.start("echo bye; exit 2", "", tmp.path(), nullptr);
+  const std::string long1 = jobs.start("sleep 30", "", tmp.path(), nullptr);
+  for (int i = 0; i < 200 && jobs.runningCount() > 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK(jobs.stopByUser(long1));
+  CHECK(!jobs.stopByUser(long1));
+  auto ended = jobs.takeEnded();
+  CHECK_EQ(ended.size(), std::size_t(2));
+  CHECK_EQ(ended.at(0).info.id, quick);
+  CHECK_EQ(ended.at(0).info.exitCode, 2);
+  CHECK_EQ(ended.at(0).output, std::string("bye\n"));
+  CHECK(ended.at(1).info.stopped);
+  CHECK(jobs.takeEnded().empty());
+  CHECK_EQ(jobs.list().size(), std::size_t(4));
+
+  // No more than a handful at a time; stopAll ends and forgets them.
+  for (std::size_t i = 0; i < BackgroundJobs::kMaxRunning; ++i) jobs.start("sleep 30", "", tmp.path(), nullptr);
+  bool refused = false;
+  try {
+    jobs.start("sleep 30", "", tmp.path(), nullptr);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHECK(refused);
+  jobs.stopAll();
+  CHECK(jobs.list().empty());
+  std::lock_guard lock(m);
+  CHECK(changes >= 8);
+}
+
+TEST(bash_tool_starts_reads_and_stops_background_commands) {
+  Fixture f;
+  CHECK(f.error("bash", R"({"command":"sleep 5","background":true})").find("not available") != std::string::npos);
+  BackgroundJobs jobs;
+  f.ctx.jobs = &jobs;
+
+  ToolResult started = f.run("bash", R"({"command":"echo up; sleep 30","background":true,"description":"dev server"})");
+  CHECK(!started.isError);
+  CHECK(started.output.find("Started in the background as bg1") == 0);
+  CHECK(started.output.find("Output so far:\nup\n") != std::string::npos);
+  CHECK_EQ(started.meta["job"].asString(), std::string("bg1"));
+  CHECK_EQ(jobs.list().at(0).description, std::string("dev server"));
+
+  ToolResult idle = f.run("bash_output", R"({"id":"bg1"})");
+  CHECK(idle.output.find("bg1 is still running") == 0);
+  CHECK(idle.output.find("(no new output)") != std::string::npos);
+  CHECK_EQ(idle.title, std::string("bg1 · running"));
+  CHECK(f.registry.find("bash_output")->repeatable());  // polling is not a doom loop
+  CHECK(!f.registry.find("bash")->repeatable());
+
+  ToolResult stopped = f.run("bash_stop", R"({"id":"bg1"})");
+  CHECK(stopped.output.find("bg1 was stopped") == 0);
+  CHECK(!stopped.isError);
+  CHECK_EQ(jobs.runningCount(), std::size_t(0));
+  CHECK(f.error("bash_stop", R"({"id":"bg7"})").find("Known: bg1 (ended)") != std::string::npos);
+
+  // What fails at once is reported at once, as an ordinary failed command.
+  ToolResult typo = f.run("bash", R"({"command":"hermit-no-such-program --serve","background":true})");
+  CHECK(typo.isError);
+  CHECK(typo.output.find("not found") != std::string::npos);
+  CHECK(typo.output.find("[exit code 127]") != std::string::npos);
+  CHECK(typo.output.find("nothing is running in the background") != std::string::npos);
+
+  // A build: wait for it instead of polling.
+  f.run("bash", R"({"command":"sleep 1.3; echo built; exit 1","background":true})");
+  ToolResult built = f.run("bash_output", R"({"id":"bg3","wait":20})");
+  CHECK(built.isError);
+  CHECK(built.output.find("bg3 ended with exit code 1") == 0);
+  CHECK(built.output.find("built\n") != std::string::npos);
+
+  // The same permission rules as any other command.
+  f.perms.setRules(Ruleset::fromJson(Json::parse(R"({"bash": {"*": "allow", "rm *": "deny"}})")));
+  CHECK(f.error("bash", R"({"command":"rm -rf x","background":true})").find("DENIED") == 0);
+  CHECK_EQ(jobs.list().size(), std::size_t(3));
 }
 
 TEST(bash_tool_runs_and_reports_failures) {

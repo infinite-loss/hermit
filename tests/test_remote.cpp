@@ -621,6 +621,46 @@ TEST(remote_hands_a_prompt_sent_during_a_run_to_the_model) {
   CHECK_EQ(c.get("/api/state").json()["state"]["queue"].size(), std::size_t(0));
 }
 
+TEST(remote_lists_and_stops_background_commands) {
+  Fixture f;
+  f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo up; sleep 30", "background": true})"), test::FakeLlm::text("It is running.")};
+  RemoteApp app(*f.engine, {});
+  Client c{app};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "start the server"})").status, 200);
+  CHECK(c.waitIdle());
+  // The run is over, the command is not: browsers see it and can end it.
+  Json jobs = c.get("/api/state").json()["jobs"];
+  CHECK_EQ(jobs.size(), std::size_t(1));
+  CHECK_EQ(jobs.at(0)["id"].asString(), std::string("bg1"));
+  CHECK_EQ(jobs.at(0)["command"].asString(), std::string("echo up; sleep 30"));
+  CHECK(jobs.at(0)["running"].asBool());
+  CHECK_EQ(c.post("/api/job/stop", R"({"id": "bg1"})").status, 200);
+  CHECK_EQ(c.post("/api/job/stop", R"({"id": "bg1"})").status, 404);
+  jobs = c.get("/api/state").json()["jobs"];
+  CHECK(!jobs.at(0)["running"].asBool());
+  CHECK(jobs.at(0)["stopped"].asBool());
+
+  // The model did not see that happen: it is told with its next request.
+  f.llm->script = {test::FakeLlm::text("Noted.")};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "and now?"})").status, 200);
+  CHECK(c.waitIdle());
+  bool told = false;
+  for (const auto& m : f.llm->requests.back().messages) told = told || m.content.find("The background command bg1 (`echo up; sleep 30`) was stopped by the user") != std::string::npos;
+  CHECK(told);
+  bool shown = false;
+  for (const auto& item : c.items()) shown = shown || (item["kind"].asString() == "info" && item["text"].asString() == "Background command bg1 was stopped by the user");
+  CHECK(shown);
+
+  // What is still running when another session is opened ends with the old one.
+  f.llm->script = {test::FakeLlm::call("bash", R"({"command": "sleep 30", "background": true})"), test::FakeLlm::text("Started.")};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "once more"})").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(f.engine->jobs().runningCount(), std::size_t(1));
+  CHECK_EQ(c.post("/api/session/new").status, 200);
+  CHECK(f.engine->jobs().list().empty());
+  CHECK_EQ(c.get("/api/state").json()["jobs"].size(), std::size_t(0));
+}
+
 TEST(remote_rejected_permission_and_interrupt) {
   Fixture f(R"("permission": {"bash": "ask"})");
   f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo nope"})"), test::FakeLlm::text("ok, not running it")};

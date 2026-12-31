@@ -112,14 +112,26 @@ void ContainerSandbox::stop() {
 
 ProcessResult ContainerSandbox::run(const std::string& command, const fs::path& cwd, int timeoutMs, const CancelToken& cancel,
                                     std::size_t maxOutputBytes) {
+  ProcessOptions options;
+  options.timeoutMs = timeoutMs;
+  options.cancel = cancel;
+  options.maxOutputBytes = maxOutputBytes;
+  return exec(command, cwd, std::move(options));
+}
+
+ProcessResult ContainerSandbox::stream(const std::string& command, const fs::path& cwd, const CancelToken& cancel, const OutputSink& onOutput) {
+  ProcessOptions options;
+  options.cancel = cancel;
+  options.maxOutputBytes = 4096;  // enough to recognise an error of the runtime
+  options.onOutput = onOutput;
+  return exec(command, cwd, std::move(options));
+}
+
+ProcessResult ContainerSandbox::exec(const std::string& command, const fs::path& cwd, ProcessOptions opts) {
   if (!canRunIn(cwd)) throw SandboxError("only the project directory is mounted in the sandbox: " + cwd.string());
   for (int attempt = 0;; ++attempt) {
     ensureStarted();
     const std::string token = randomHex(8);
-    ProcessOptions opts;
-    opts.timeoutMs = timeoutMs;
-    opts.cancel = cancel;
-    opts.maxOutputBytes = maxOutputBytes;
     opts.onKill = [this, token] {
       ProcessOptions killOpts;
       killOpts.timeoutMs = 10000;

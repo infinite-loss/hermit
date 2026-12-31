@@ -118,6 +118,22 @@ const char* stateName(McpServerStatus::State state) {
   return "";
 }
 
+// The commands that run (or ran) in the background, newest first.
+Json jobsJson(const std::vector<JobInfo>& jobs) {
+  Json list = Json::array();
+  for (auto it = jobs.rbegin(); it != jobs.rend(); ++it)
+    list.push(Json::object()
+                  .set("id", it->id)
+                  .set("command", utf8::sanitize(utf8::truncate(it->command, 2000)))
+                  .set("description", utf8::sanitize(it->description))
+                  .set("running", it->running)
+                  .set("stopped", it->stopped)
+                  .set("exitCode", it->exitCode)
+                  .set("startedMs", it->startedMs)
+                  .set("endedMs", it->endedMs));
+  return list;
+}
+
 Json mcpJson(const std::vector<McpServerStatus>& statuses) {
   Json list = Json::array();
   for (const auto& s : statuses) {
@@ -371,6 +387,18 @@ RemoteApp::RemoteApp(Engine& engine, RemoteOptions options)
       s->cv.notify_one();
     }
   });
+  engine_.jobs().setOnChange([this] {
+    // On the thread of a background command, or of whoever started or stopped
+    // one (possibly holding mutex_): like the MCP events, subscribers only.
+    std::lock_guard lock(subscribersMutex_);
+    const std::string event = Json::object().set("type", "jobs").set("jobs", jobsJson(engine_.jobs().list())).dump();
+    for (const auto& s : subscribers_) {
+      std::lock_guard sl(s->mutex);
+      s->queue.push_back(event);
+      s->bytes += event.size();
+      s->cv.notify_one();
+    }
+  });
   engine_.startMcp();
   worker_ = std::thread([this] { workerLoop(); });
 }
@@ -388,6 +416,7 @@ RemoteApp::~RemoteApp() {
   for (auto& t : background_)
     if (t.joinable()) t.join();
   engine_.mcp().setOnChange(nullptr);
+  engine_.jobs().setOnChange(nullptr);
   engine_.permissions().setPrompter(nullptr);
   artifacts_.setOnPublish(nullptr);
   engine_.tools().remove(kArtifactToolName);
@@ -408,10 +437,6 @@ bool RemoteApp::idle() const {
 // ------------------------------------------------------------------ worker
 
 void RemoteApp::workerLoop() {
-  struct Quiet : StreamListener {
-    void onTextDelta(std::string_view) override {}
-    void onReasoningDelta(std::string_view) override {}
-  } quiet;
   for (;;) {
     Job job;
     std::string agent;
@@ -435,7 +460,7 @@ void RemoteApp::workerLoop() {
       emitState();
     }
     AgentOutcome outcome;
-    if (job.kind == Job::Kind::Compact) outcome = engine_.compact(session_, model, quiet, cancel);
+    if (job.kind == Job::Kind::Compact) outcome = engine_.compact(session_, model, cancel);
     else outcome = engine_.run(session_, job.text, agent, model, *listener_, cancel, std::move(job.images), [this] { return takeQueued(); });
     finishJob(job, outcome);
   }
@@ -657,6 +682,7 @@ void RemoteApp::openSessionLocked(Session session, bool initial) {
   title_ = session_.title;
   usage_ = session_.lastUsage;
   queue_.clear();
+  engine_.jobs().stopAll();  // what the model left running belongs to the session it knows about
   engine_.permissions().clearApprovals();
   engine_.todos().set({});
   const auto& agents = engine_.config().agents;
@@ -870,7 +896,8 @@ Json RemoteApp::snapshotJson() const {
       .set("items", std::move(items))
       .set("artifacts", std::move(artifacts))
       .set("history", std::move(history))
-      .set("mcp", mcpJson(engine_.mcp().statuses()));
+      .set("mcp", mcpJson(engine_.mcp().statuses()))
+      .set("jobs", jobsJson(engine_.jobs().list()));
 }
 
 void RemoteApp::emit(const Json& event) {
@@ -1249,6 +1276,11 @@ void RemoteApp::serveApiPost(const ServerRequest& req, ServerResponse& res) {
       return sendOk(res);
     }
     return sendError(res, 404, "that request was already answered");
+  }
+  if (path == "/api/job/stop") {
+    // Without mutex_: ending a process group takes a moment, and the page must stay responsive.
+    if (!engine_.jobs().stopByUser(body["id"].asString())) return sendError(res, 404, "that command is not running any more");
+    return sendOk(res);
   }
   if (path == "/api/queue/clear") {
     std::lock_guard lock(mutex_);

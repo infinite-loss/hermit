@@ -6,6 +6,7 @@
 // transparent to the model and lets the container run without a network.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +32,11 @@ class CommandRunner {
   virtual ~CommandRunner() = default;
   virtual ProcessResult run(const std::string& command, const fs::path& cwd, int timeoutMs, const CancelToken& cancel,
                             std::size_t maxOutputBytes) = 0;
+  // The same without a time limit, for commands that run in the background:
+  // the output is passed on as it arrives instead of being collected. Returns
+  // when the command ends or `cancel` fires.
+  using OutputSink = std::function<void(std::string_view)>;
+  virtual ProcessResult stream(const std::string& command, const fs::path& cwd, const CancelToken& cancel, const OutputSink& onOutput) = 0;
   // True when `cwd` can be used as a working directory.
   virtual bool canRunIn(const fs::path& cwd) const = 0;
 };
@@ -40,6 +46,14 @@ class HostRunner : public CommandRunner {
   ProcessResult run(const std::string& command, const fs::path& cwd, int timeoutMs, const CancelToken& cancel,
                     std::size_t maxOutputBytes) override {
     return runShell(command, cwd, timeoutMs, cancel, maxOutputBytes);
+  }
+  ProcessResult stream(const std::string& command, const fs::path& cwd, const CancelToken& cancel, const OutputSink& onOutput) override {
+    ProcessOptions options;
+    options.cwd = cwd;
+    options.cancel = cancel;
+    options.maxOutputBytes = 0;
+    options.onOutput = onOutput;
+    return runProcess({"/bin/sh", "-c", command}, options);
   }
   bool canRunIn(const fs::path&) const override { return true; }
 };
@@ -60,6 +74,7 @@ class ContainerSandbox : public CommandRunner {
 
   ProcessResult run(const std::string& command, const fs::path& cwd, int timeoutMs, const CancelToken& cancel,
                     std::size_t maxOutputBytes) override;
+  ProcessResult stream(const std::string& command, const fs::path& cwd, const CancelToken& cancel, const OutputSink& onOutput) override;
   bool canRunIn(const fs::path& cwd) const override;
 
   // Starts the container if it is not running yet. Throws SandboxError.
@@ -75,6 +90,8 @@ class ContainerSandbox : public CommandRunner {
   std::vector<std::string> killArgv(const std::string& jobToken) const;
 
  private:
+  ProcessResult exec(const std::string& command, const fs::path& cwd, ProcessOptions options);
+
   SandboxConfig config_;
   fs::path root_;
   std::string name_;

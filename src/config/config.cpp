@@ -110,6 +110,8 @@ Config ConfigLoader::fromJson(const Json& json) {
   cfg.maxSteps = static_cast<int>(std::clamp<std::int64_t>(json["maxSteps"].asInt(500), 1, 10000));
   cfg.permission = json["permission"];
   Ruleset::fromJson(cfg.permission);  // validate early
+  cfg.compaction.automatic = json["compaction"]["auto"].asBool(true);
+  cfg.compaction.threshold = std::clamp(json["compaction"]["threshold"].asDouble(0.8), 0.2, 0.95);
   for (const auto& item : json["instructions"].items())
     if (item.isString()) cfg.instructions.push_back(item.asString());
 

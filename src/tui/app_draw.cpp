@@ -268,10 +268,13 @@ void App::drawFooter() {
     if (queued) cx = screen_.put(cx + 2, y, std::to_string(queued) + " queued", muted);
   } else if (leader_) {
     cx = screen_.put(cx, y, "ctrl+x", fgStyle(theme_->primary).withBold());
-    cx = screen_.put(cx + 1, y, "n new · l sessions · m models · a agents · t themes · c compact · h help · q quit", muted, W - cx - 3);
+    cx = screen_.put(cx + 1, y, "n new · l sessions · m models · a agents · t themes · c compact · j jobs · h help · q quit", muted, W - cx - 3);
   } else {
     cx = screen_.put(cx, y, utf8::truncate(shortPath(engine_.root()), std::max(10, W / 2)), muted);
   }
+  if (!leader_)
+    if (const std::size_t jobs = engine_.jobs().runningCount())
+      cx = screen_.put(cx + 2, y, std::to_string(jobs) + " in background (/jobs)", fgStyle(theme_->warning));
   std::string right;
   if (!transcript_.following()) right = "↓ pgdn to follow";
   else if (transcript_.empty()) right = std::string("hermit ") + HERMIT_VERSION;

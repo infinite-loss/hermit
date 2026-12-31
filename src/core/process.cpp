@@ -121,6 +121,7 @@ ProcessResult runProcess(const std::vector<std::string>& argv, const ProcessOpti
         for (;;) {
           ssize_t n = ::read(readEnd.get(), buf, sizeof buf);
           if (n <= 0) break;
+          if (options.onOutput) options.onOutput(std::string_view(buf, static_cast<std::size_t>(n)));
           if (result.output.size() < maxOutputBytes) result.output.append(buf, static_cast<std::size_t>(n));
           else result.truncated = true;
         }
@@ -132,6 +133,7 @@ ProcessResult runProcess(const std::vector<std::string>& argv, const ProcessOpti
     if (n == 0) {
       eof = true;
     } else if (n > 0) {
+      if (options.onOutput) options.onOutput(std::string_view(buf, static_cast<std::size_t>(n)));
       std::size_t room = result.output.size() < maxOutputBytes ? maxOutputBytes - result.output.size() : 0;
       std::size_t take = std::min(room, static_cast<std::size_t>(n));
       result.output.append(buf, take);

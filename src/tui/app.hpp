@@ -103,6 +103,7 @@ class App : private PermissionPrompter {
   void openPalette();
   void openPermissionsDialog();
   void openMcpDialog();
+  void openJobsDialog();
   void onMcpChanged();
   void startConnect();
   void compact();
