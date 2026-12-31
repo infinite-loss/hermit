@@ -128,6 +128,7 @@ const UI = {
   theme: store.get('theme', ''),
   details: Math.min(2, Math.max(0, parseInt(store.get('details', '0'), 10) || 0)),
   thinking: store.get('thinking', '1') !== '0',
+  notify: store.get('notify', '0') === '1',
   artifact: null,       // { id, version (null: latest), source }
   attachments: [],      // { name, data (base64), url }
   stick: true,
@@ -1305,6 +1306,100 @@ async function openPermissions() {
   });
 }
 
+// ----------------------------------------------------------- notifications
+//
+// Tells you when a run is over or waits for your approval while you are looking
+// at something else. Browsers only allow system notifications on https and on
+// localhost; on a plain http LAN address (and wherever they are blocked) a short
+// sound has to do.
+
+let audio = null;
+
+function canNotify() { return 'Notification' in window && window.isSecureContext; }
+function notifyGranted() { return canNotify() && Notification.permission === 'granted'; }
+
+// Browsers keep a page silent until the user has done something on it: get
+// the audio output ready on that occasion.
+function primeSound() {
+  if (!UI.notify) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!audio && Ctx) audio = new Ctx();
+    if (audio && audio.state === 'suspended') audio.resume();
+  } catch { /* no sound then */ }
+}
+
+function chime(urgent) {
+  if (!audio || audio.state !== 'running') return false;
+  const tones = urgent ? [880, 660, 880] : [660, 880];
+  tones.forEach((freq, k) => {
+    const osc = audio.createOscillator(), gain = audio.createGain();
+    const at = audio.currentTime + k * 0.16;
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.18, at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.15);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(at);
+    osc.stop(at + 0.16);
+  });
+  return true;
+}
+
+function notify(kind, title, body) {
+  if (!UI.notify || !(document.hidden || !document.hasFocus())) return;
+  if (notifyGranted()) {
+    try {
+      const n = new Notification(title, { body: String(body || '').slice(0, 240), tag: 'hermit-' + kind, icon: '/favicon.svg' });
+      n.onclick = () => { window.focus(); n.close(); };
+      return;
+    } catch { /* e.g. Chrome on Android, which only notifies from a service worker */ }
+  }
+  chime(kind === 'approval');
+}
+
+// What a run that just ended came to, for the notification.
+function runOutcome() {
+  let from = S.items.length;
+  while (from > 0 && S.items[from - 1].kind !== 'user') from--;
+  const turn = S.items.slice(from);
+  if (turn.some((it) => it.kind === 'info' && it.text === 'Interrupted')) return null;  // somebody stopped it: no news
+  const error = turn.filter((it) => it.kind === 'error').pop();
+  if (error) return { title: 'hermit: the run failed', body: error.text };
+  const answer = turn.filter((it) => it.kind === 'assistant' && String(it.text || '').trim()).pop();
+  return { title: 'hermit is done', body: answer ? answer.text.trim().replace(/\s+/g, ' ') : S.state.session.title };
+}
+
+function onStateChange(before, now) {
+  if (!before) return;
+  if (!before.permissions.length && now.permissions.length) {
+    notify('approval', 'hermit needs your approval', now.permissions[0].title + (now.permissions[0].detail ? ': ' + now.permissions[0].detail.split('\n')[0] : ''));
+  } else if (before.busy && !now.busy && !before.compacting && !now.queue.length) {
+    const outcome = runOutcome();
+    if (outcome) notify('done', outcome.title, outcome.body);
+  }
+}
+
+async function toggleNotify() {
+  UI.notify = !UI.notify;
+  store.set('notify', UI.notify ? '1' : '0');
+  if (!UI.notify) { toast('Notifications off'); return; }
+  primeSound();
+  const what = 'when a run ends or needs your approval while this page is in the background';
+  if (!canNotify()) {
+    toast('Notifications on: a sound ' + what + '. System notifications need https or localhost, and this page is ' + location.protocol + '//' + location.host +
+      ' (an ssh tunnel to localhost works).', 'warning');
+    return;
+  }
+  let permission = Notification.permission;
+  if (permission === 'default') {
+    try { permission = await Notification.requestPermission(); } catch { permission = 'denied'; }
+  }
+  if (permission === 'granted') toast('Notifications on: you are told ' + what, 'success');
+  else toast('Notifications on: a sound ' + what + '. The browser blocks system notifications for this site; allow them in the site settings to get those.', 'warning');
+}
+
 // ------------------------------------------------------ background commands
 
 function renderJobsButton() {
@@ -1406,6 +1501,7 @@ const COMMANDS = [
     rebuildTranscript();
     el.scroll.scrollTop = UI.stick ? el.scroll.scrollHeight : top;
   } },
+  { name: 'notify', desc: 'Tell me when a run ends or needs approval while I am elsewhere (on / off)', run: toggleNotify },
   { name: 'thinking', desc: 'Show or hide reasoning when tool calls are shown', run: () => {
     UI.thinking = !UI.thinking;
     store.set('thinking', UI.thinking ? '1' : '0');
@@ -1811,8 +1907,10 @@ function handle(event) {
     case 'state': {
       const wasBusy = S.state && S.state.busy;
       const hadPermission = S.state && S.state.permissions.length;
+      const before = S.state;
       S.state = event.state;
       S.skew = Date.now() - event.state.nowMs;
+      onStateChange(before, event.state);
       if (document.hidden) {
         if (wasBusy && !event.state.busy) UI.unseen = '✓ done · ';
         if (!hadPermission && event.state.permissions.length) UI.unseen = '';
@@ -1875,6 +1973,7 @@ if (/^\d+px$/.test(savedWidth)) document.documentElement.style.setProperty('--ar
 if (wide() && store.get('sidebar', '1') === '1') el.app.classList.add('with-sidebar');
 autosize();
 el.input.focus();
+for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, primeSound, { capture: true, passive: true });
 connect();
 
 })();

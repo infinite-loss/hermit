@@ -318,6 +318,13 @@ What you should know before opening it to a network:
   itself loads nothing from other servers either: no fonts, no CDNs, and images on the web that a reply
   mentions are shown as links.
 
+**Notifications.** `/notify` in the page turns them on for that browser: when a run ends or waits for your
+approval while the page is in the background, you get a system notification. Browsers only allow those on
+`https://` and on `localhost`, so with the plain `http://` address of another machine you get a short sound
+instead; through an SSH tunnel (`ssh -L 9500:127.0.0.1:9500 host`, then `http://localhost:9500`) the real ones
+work. Either way the browser has to be running with the page open: a phone that has put the tab to sleep is
+not reached, since that would take a push service, and hermit talks to no server but yours.
+
 ### The orchestrate agent
 
 Small models do noticeably better with narrow jobs, short contexts and an external check of their work, but
