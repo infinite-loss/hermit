@@ -128,6 +128,41 @@ TEST(paths_outside_the_project_need_external_directory_permission) {
   CHECK(f.run("read", args).output.find("s3cret") != std::string::npos);
 }
 
+TEST(full_paths_inside_the_project_are_not_external) {
+  // Whatever the fixture is asked, it rejects: a prompt shows up as a failure and in `asked`.
+  auto check = [](Fixture& f, const fs::path& root) {
+    const std::string r = root.string();
+    f.write("src/a.txt", "alpha\n");
+    CHECK(f.run("read", "{\"filePath\":\"" + r + "/src/a.txt\"}").output.find("alpha") != std::string::npos);
+    CHECK(f.run("read", "{\"filePath\":\"" + r + "/src/../src/./a.txt\"}").output.find("alpha") != std::string::npos);
+    CHECK_EQ(f.error("write", "{\"filePath\":\"" + r + "/new/dir/b.txt\",\"content\":\"beta\\n\"}"), std::string());
+    CHECK_EQ(f.read("new/dir/b.txt"), std::string("beta\n"));
+    CHECK_EQ(f.error("edit", "{\"filePath\":\"" + r + "/src/a.txt\",\"oldString\":\"alpha\",\"newString\":\"gamma\"}"), std::string());
+    CHECK_EQ(f.read("src/a.txt"), std::string("gamma\n"));
+    CHECK(f.run("list", "{\"path\":\"" + r + "\"}").output.find("src") != std::string::npos);
+    CHECK(f.run("list", "{\"path\":\"" + r + "/src/\"}").output.find("a.txt") != std::string::npos);
+    CHECK(f.run("glob", "{\"pattern\":\"*.txt\",\"path\":\"" + r + "/src\"}").output.find("a.txt") != std::string::npos);
+    CHECK(f.run("grep", "{\"pattern\":\"gamma\",\"path\":\"" + r + "\"}").output.find("a.txt") != std::string::npos);
+    CHECK(f.run("bash", "{\"command\":\"cat a.txt\",\"workdir\":\"" + r + "/src\"}").output.find("gamma") == 0);
+    CHECK(f.run("bash", "{\"command\":\"cat src/a.txt\",\"workdir\":\"" + r + "\"}").output.find("gamma") == 0);
+    for (const auto& request : f.prompter.asked) CHECK_EQ(request.permission + " " + request.title, std::string());
+  };
+  {
+    Fixture f;
+    check(f, f.tmp.path());
+  }
+  {
+    // The project reached through a symlink, with the paths spelled either way.
+    test::TempDir links;
+    Fixture f;
+    fs::create_directory_symlink(f.tmp.path(), links.path() / "proj");
+    check(f, links.path() / "proj");
+    f.ctx.root = links.path() / "proj";
+    check(f, links.path() / "proj");
+    check(f, f.tmp.path());
+  }
+}
+
 TEST(bash_tool_runs_and_reports_failures) {
   Fixture f;
   ToolResult ok = f.run("bash", R"({"command":"echo hi && pwd"})");
