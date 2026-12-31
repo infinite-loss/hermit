@@ -111,10 +111,9 @@ kbd {
 .chip-btn:hover { border-color: var(--border-active); color: var(--text); background: var(--element); }
 .badge { color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 45%, transparent); border-radius: var(--radius); padding: 0 8px; }
 .badge.net { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
-.conn { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
-.conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); }
-.conn.live i { background: var(--success); box-shadow: 0 0 6px color-mix(in srgb, var(--success) 70%, transparent); }
-.conn.down i { background: var(--error); animation: blink 1s steps(2) infinite; }
+/* Only there while the connection to hermit is down. */
+.conn { display: inline-flex; align-items: center; gap: 6px; color: var(--error); }
+.conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--error); animation: blink 1s steps(2) infinite; }
 
 /* ------------------------------------------------------------ sidebar */
 
@@ -500,7 +499,7 @@ body.hide-thinking .reasoning { display: none; }
   .app.with-sidebar .scrim { display: block; position: fixed; inset: 36px 0 0 0; z-index: 39; background: rgb(0 0 0 / 0.5); }
   .artifact-panel { position: fixed; z-index: 45; inset: 36px 0 0 0; border-left: 0; }
   .resizer { display: none; }
-  .crumb, .crumb-sep, #conn-text { display: none; }
+  .crumb, .crumb-sep { display: none; }
   .column { padding: 0 10px; }
   .usage { display: none; }
   .home { padding-top: 9vh; }

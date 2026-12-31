@@ -961,10 +961,7 @@ function updateTitle() {
 
 function setConnected(on) {
   S.connected = on;
-  const conn = $('conn');
-  conn.className = 'conn ' + (on ? 'live' : 'down');
-  conn.title = on ? 'Connected to hermit' : 'Connection lost; retrying';
-  $('conn-text').textContent = on ? 'live' : 'offline';
+  $('conn').hidden = on;
   renderRunStatus();
 }
 
