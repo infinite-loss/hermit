@@ -339,6 +339,8 @@ RemoteApp::RemoteApp(Engine& engine, RemoteOptions options)
   const Json state = engine_.loadState();
   for (const auto& h : state["history"].items())
     if (h.isString()) history_.push_back(h.asString());
+  savedHistory_ = history_;
+  incognito_ = options_.incognito;
   const auto& agents = engine_.config().agents;
   const std::string wantedAgent = !options_.agent.empty() ? options_.agent : state["agent"].asString();
   for (std::size_t i = 0; i < agents.size(); ++i)
@@ -461,7 +463,9 @@ void RemoteApp::workerLoop() {
     }
     AgentOutcome outcome;
     if (job.kind == Job::Kind::Compact) outcome = engine_.compact(session_, model, cancel);
-    else outcome = engine_.run(session_, job.text, agent, model, *listener_, cancel, std::move(job.images), [this] { return takeQueued(); });
+    else
+      outcome = engine_.run(session_, job.text, agent, model, *listener_, cancel, std::move(job.images), [this] { return takeQueued(); },
+                            [this] { return sendNowWanted(); });
     finishJob(job, outcome);
   }
 }
@@ -475,8 +479,15 @@ std::vector<UserInput> RemoteApp::takeQueued() {
     out.push_back({std::move(queue_.front().text), std::move(queue_.front().images)});
     queue_.pop_front();
   }
+  sendNow_ = false;
   if (!out.empty()) emitState();
   return out;
+}
+
+// On the worker thread, while a tool waits for a command.
+bool RemoteApp::sendNowWanted() {
+  std::lock_guard lock(mutex_);
+  return sendNow_ && !queue_.empty() && queue_.front().kind == Job::Kind::Prompt;
 }
 
 void RemoteApp::finishJob(const Job& job, const AgentOutcome& outcome) {
@@ -494,6 +505,7 @@ void RemoteApp::finishJob(const Job& job, const AgentOutcome& outcome) {
   permission_.notify_all();
 
   busy_ = false;
+  sendNow_ = false;
   status_.clear();
   usage_ = session_.lastUsage;
   title_ = session_.title;
@@ -676,8 +688,12 @@ void RemoteApp::loadItemsFromSession() {
   }
 }
 
+// A session that was just created takes over the incognito mode; opening a
+// saved one ends the mode, since that session is on disk and stays there.
 void RemoteApp::openSessionLocked(Session session, bool initial) {
   session_ = std::move(session);
+  if (session_.messages.empty()) session_.incognito = incognito_;
+  else incognito_ = false;
   sessionId_ = session_.id;
   title_ = session_.title;
   usage_ = session_.lastUsage;
@@ -692,7 +708,7 @@ void RemoteApp::openSessionLocked(Session session, bool initial) {
       if (agents[i].name == session_.agent) agentIndex_ = i;
   if (!(initial && !options_.model.empty()))
     if (ModelRef ref = ModelRef::parse(session_.model); ref.valid() && engine_.config().findProvider(ref.provider)) model_ = ref;
-  artifacts_.open(session_.id);
+  artifacts_.open(session_.id, !session_.incognito);
   loadItemsFromSession();
 }
 
@@ -777,7 +793,8 @@ void RemoteApp::saveState() {
   state.set("agent", agentName());
   if (model_.valid()) state.set("model", model_.str());
   Json history = Json::array();
-  for (std::size_t i = history_.size() > 100 ? history_.size() - 100 : 0; i < history_.size(); ++i) history.push(history_[i]);
+  const auto& h = savedHistory_;
+  for (std::size_t i = h.size() > 100 ? h.size() - 100 : 0; i < h.size(); ++i) history.push(h[i]);
   state.set("history", std::move(history));
   engine_.saveState(state);
 }
@@ -866,6 +883,7 @@ Json RemoteApp::stateJson() const {
   state.set("session", Json::object().set("id", sessionId_).set("title", title_))
       .set("busy", busy_)
       .set("compacting", compacting_)
+      .set("incognito", incognito_)
       .set("status", status_)
       .set("startedMs", runStartMs_)
       .set("nowMs", nowMs())
@@ -877,6 +895,7 @@ Json RemoteApp::stateJson() const {
       .set("usage", Json::object().set("prompt", usage_.promptTokens).set("completion", usage_.completionTokens).set("total", usage_.totalTokens))
       .set("contextWindow", contextWindow)
       .set("queue", std::move(queue))
+      .set("sendNow", sendNow_)
       .set("permissions", std::move(permissions))
       .set("todos", std::move(todos));
   return state;
@@ -1251,7 +1270,9 @@ void RemoteApp::serveApiPost(const ServerRequest& req, ServerResponse& res) {
     job.text = text;
     job.images = std::move(images);
     queue_.push_back(std::move(job));
+    if (busy_ && body["now"].asBool(false)) sendNow_ = true;
     if (history_.empty() || history_.back() != text) history_.push_back(text);
+    if (!incognito_ && (savedHistory_.empty() || savedHistory_.back() != text)) savedHistory_.push_back(text);
     saveState();
     emitState();
     wake_.notify_one();
@@ -1282,8 +1303,16 @@ void RemoteApp::serveApiPost(const ServerRequest& req, ServerResponse& res) {
     if (!engine_.jobs().stopByUser(body["id"].asString())) return sendError(res, 404, "that command is not running any more");
     return sendOk(res);
   }
+  if (path == "/api/queue/send-now") {
+    std::lock_guard lock(mutex_);
+    if (!busy_ || queue_.empty() || queue_.front().kind != Job::Kind::Prompt) return sendError(res, 409, "Nothing is waiting for the model");
+    sendNow_ = true;
+    emitState();
+    return sendOk(res);
+  }
   if (path == "/api/queue/clear") {
     std::lock_guard lock(mutex_);
+    sendNow_ = false;
     queue_.clear();
     emitState();
     return sendOk(res);
@@ -1328,8 +1357,10 @@ void RemoteApp::serveApiPost(const ServerRequest& req, ServerResponse& res) {
     if (!idleLocked()) return sendError(res, 409, kBusy);
     auto loaded = Session::validId(id) ? engine_.sessions().load(id) : std::nullopt;
     if (!loaded) return sendError(res, 404, "Could not open session " + id);
+    const bool wasIncognito = incognito_;
     openSessionLocked(std::move(*loaded));
     emitSnapshot();
+    if (wasIncognito && !incognito_) toast("Incognito is off: this is a saved session, and it stays one", "warning");
     return sendOk(res);
   }
   if (path == "/api/session/delete") {
@@ -1341,6 +1372,35 @@ void RemoteApp::serveApiPost(const ServerRequest& req, ServerResponse& res) {
     artifacts_.removeSession(id);
     emit(Json::object().set("type", "sessions"));
     return sendOk(res);
+  }
+  if (path == "/api/incognito") {
+    std::lock_guard lock(mutex_);
+    if (!idleLocked()) return sendError(res, 409, kBusy);
+    const bool on = body["on"].isBool() ? body["on"].asBool() : !incognito_;
+    if (on == incognito_) return sendJson(res, 200, Json::object().set("ok", true).set("incognito", on).set("changed", false));
+    const bool hadMessages = !session_.messages.empty();
+    try {
+      // The artifacts first: they can be put back if the session cannot follow.
+      artifacts_.setPersistent(!on);
+      try {
+        engine_.setIncognito(session_, on);
+      } catch (...) {
+        artifacts_.setPersistent(on);
+        throw;
+      }
+    } catch (const std::exception& e) {
+      return sendError(res, 500, e.what());
+    }
+    incognito_ = on;
+    if (on) {
+      // The prompts of this session leave the saved prompt history as well.
+      const std::vector<std::string> prompts = Engine::promptsOf(session_);
+      std::erase_if(savedHistory_, [&](const std::string& h) { return std::find(prompts.begin(), prompts.end(), h) != prompts.end(); });
+      saveState();
+    }
+    emitState();
+    emit(Json::object().set("type", "sessions"));
+    return sendJson(res, 200, Json::object().set("ok", true).set("incognito", on).set("changed", true).set("hadMessages", hadMessages));
   }
   if (path == "/api/compact") {
     std::lock_guard lock(mutex_);

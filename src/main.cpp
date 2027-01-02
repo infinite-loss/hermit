@@ -35,6 +35,7 @@ Options:
   -c, --continue                   continue the most recent session of this directory
   -s, --session <id>               continue a specific session
   -C, --cwd <dir>                  project directory (default: current directory)
+      --incognito                  do not save the session or its prompts (in the UIs: /incognito)
       --yes                        (run) approve permission requests that would ask
       --sandbox / --no-sandbox     run commands in a container (overrides config "sandbox")
       --network / --no-network     give the sandbox network access (default: none)
@@ -148,6 +149,7 @@ int runHeadless(Engine& engine, const tui::AppOptions& options, bool approve) {
     return 2;
   }
   Session session = Session::create(engine.root().string());
+  session.incognito = options.incognito;
   if (!options.resumeSessionId.empty()) {
     auto loaded = engine.sessions().load(options.resumeSessionId);
     if (!loaded) {
@@ -311,6 +313,8 @@ int main(int argc, char** argv) {
       options.resumeSessionId = value("--session");
     } else if (arg == "-C" || arg == "--cwd") {
       cwd = value("--cwd");
+    } else if (arg == "--incognito") {
+      options.incognito = true;
     } else if (arg == "--yes") {
       approve = true;
     } else if (arg == "--sandbox" || arg == "--no-sandbox") {
@@ -342,6 +346,11 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (options.incognito && (options.continueLast || !options.resumeSessionId.empty())) {
+    std::fprintf(stderr, "hermit: --incognito starts a session that is not saved; it cannot continue a saved one "
+                         "(open it and use /incognito to take it off the disk)\n");
+    return 2;
+  }
   try {
     std::error_code ec;
     fs::path root = cwd.empty() ? fs::current_path(ec) : fsutil::expandHome(cwd);
@@ -377,6 +386,7 @@ int main(int argc, char** argv) {
       remoteOptions.initialPrompt = options.initialPrompt;
       remoteOptions.model = options.model;
       remoteOptions.agent = options.agent;
+      remoteOptions.incognito = options.incognito;
       return runRemote(engine, std::move(remoteOptions));
     }
     if (!tui::Terminal::interactive()) {

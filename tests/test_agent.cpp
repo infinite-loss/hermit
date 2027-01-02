@@ -467,6 +467,91 @@ TEST(agent_tells_the_model_when_a_background_command_ended) {
   CHECK(g.session.messages[12].content.find("bg2 was stopped") == 0);
 }
 
+TEST(a_message_to_be_read_now_moves_the_running_command_to_the_background) {
+  AgentFixture f;
+  BackgroundJobs jobs;
+  f.options.jobs = &jobs;
+  fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
+  // One response: a long command, then a call that was written as if it had finished.
+  ChatResult both = test::FakeLlm::call("bash", R"({"command":"echo started; sleep 30; echo finished"})", "c1");
+  both.message.toolCalls.push_back({"c2", "read", R"({"filePath":"note.txt"})"});
+  f.llm.script.push_back(both);
+  f.llm.script.push_back(test::FakeLlm::call("bash_stop", R"({"id":"bg1"})", "c3"));
+  f.llm.script.push_back(test::FakeLlm::text("Stopped it."));
+  std::vector<std::string> typed;
+  std::int64_t typedAt = 0;  // a moment after the command started
+  f.rec.onStart = [&](const ToolCall& call) {
+    if (call.id != "c1") return;
+    typed.push_back("stop, that is the wrong directory");
+    typedAt = nowMs() + 300;
+  };
+  f.options.pendingInput = [&] {
+    std::vector<Message> out;
+    for (const auto& text : typed) out.push_back(Message{Role::User, text, {}, {}, {}, {}});
+    typed.clear();
+    return out;
+  };
+  f.options.inputWaiting = [&] { return !typed.empty() && nowMs() >= typedAt; };
+  const std::int64_t before = nowMs();
+  AgentOutcome out = f.run();
+  CHECK(out.status == AgentOutcome::Status::Completed);
+  CHECK(nowMs() - before < 10000);  // nobody waited for the command
+
+  // user, both calls, the command let go, the call not run, the message, stop, its result, answer.
+  CHECK_EQ(f.session.messages.size(), std::size_t(8));
+  const Message& moved = f.session.messages[2];
+  CHECK(moved.content.find("moved to the background as bg1") != std::string::npos);
+  CHECK(moved.content.find("started\n") != std::string::npos);
+  CHECK_EQ(moved.meta["job"].asString(), std::string("bg1"));
+  CHECK(!moved.meta["error"].asBool(false));
+  const Message& skipped = f.session.messages[3];
+  CHECK_EQ(skipped.toolCallId, std::string("c2"));
+  CHECK(skipped.content.find("[hermit] Not run: the user sent a message") == 0);
+  CHECK(skipped.meta["error"].asBool(false));
+  CHECK_EQ(f.session.messages[4].content, std::string("stop, that is the wrong directory"));
+  CHECK_EQ(f.llm.requests.at(1).messages.back().content, std::string("stop, that is the wrong directory"));
+  CHECK(f.session.messages[6].content.find("bg1 was stopped") == 0);
+  // Both calls were shown to the user, the second one as failed.
+  CHECK_EQ(f.rec.started.size(), std::size_t(3));
+  CHECK_EQ(f.rec.started.at(1), std::string("read:note.txt"));
+  CHECK(f.rec.results.at(1).isError);
+  CHECK_EQ(jobs.runningCount(), std::size_t(0));
+
+  // A message that can wait does: the command is waited for as before.
+  AgentFixture g;
+  g.options.jobs = &jobs;
+  g.llm.script.push_back(test::FakeLlm::call("bash", R"({"command":"sleep 0.4; echo finished"})", "c1"));
+  g.llm.script.push_back(test::FakeLlm::text("Done."));
+  g.rec.onStart = [&](const ToolCall&) { typed.push_back("then commit it"); };
+  g.options.pendingInput = f.options.pendingInput;
+  g.options.inputWaiting = [] { return false; };
+  CHECK(g.run().status == AgentOutcome::Status::Completed);
+  CHECK_EQ(g.session.messages[2].content, std::string("finished\n"));
+  CHECK_EQ(g.session.messages[3].content, std::string("then commit it"));
+  CHECK(jobs.list().size() == 1);  // only the one from before
+}
+
+TEST(a_sub_agent_keeps_its_command_when_the_user_sends_a_message) {
+  AgentFixture f;
+  BackgroundJobs jobs;
+  f.options.jobs = &jobs;
+  f.llm.script.push_back(test::FakeLlm::call("task", R"({"description":"Build","prompt":"Run the build and report."})", "t1"));
+  f.llm.script.push_back(test::FakeLlm::call("bash", R"({"command":"sleep 0.4; echo built"})", "s1"));
+  f.llm.script.push_back(test::FakeLlm::text("It built."));
+  f.llm.script.push_back(test::FakeLlm::text("Done."));
+  // Sent while the sub-agent's command runs: it cannot be read before the sub-agent is done anyway.
+  bool now = false;
+  f.rec.onStart = [&](const ToolCall& call) { now = now || call.id == "s1"; };
+  f.options.inputWaiting = [&] { return now; };
+  f.options.pendingInput = [&] {
+    now = false;
+    return std::vector<Message>();
+  };
+  CHECK(f.run().status == AgentOutcome::Status::Completed);
+  CHECK(jobs.list().empty());
+  CHECK_EQ(f.rec.results.at(0).output, std::string("built\n"));
+}
+
 TEST(task_tool_runs_a_sub_agent_in_a_fresh_context) {
   AgentFixture f;
   fsutil::writeFileAtomic(f.tmp.path() / "note.txt", "remember the milk\n");
@@ -719,6 +804,61 @@ TEST(engine_run_persists_session_and_applies_rules) {
   AgentOutcome unknown = f.engine->run(bad, "x", "build", ModelRef{"ghost", "m"}, rec, CancelToken());
   CHECK(unknown.status == AgentOutcome::Status::Failed);
   CHECK(unknown.error.find("unknown provider") != std::string::npos);
+}
+
+TEST(an_incognito_session_is_never_on_disk) {
+  EngineFixture f;
+  const fs::path dir = f.paths.sessionsDir();
+  auto files = [&] {
+    std::size_t n = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) ++n;
+    return n;
+  };
+  f.llm->script = {test::FakeLlm::call("list", R"({"path":"."})", "c1"), test::FakeLlm::text("done"), test::FakeLlm::text("summary"),
+                   test::FakeLlm::text("more"), test::FakeLlm::text("again")};
+  Session session = Session::create(f.engine->root().string());
+  session.incognito = true;
+  Recorder rec;
+  CHECK(f.engine->run(session, "the secret plan", "build", ModelRef{"p", "small"}, rec, CancelToken()).status == AgentOutcome::Status::Completed);
+  CHECK_EQ(session.messages.size(), std::size_t(4));
+  CHECK_EQ(files(), std::size_t(0));
+  CHECK(!f.engine->sessions().load(session.id).has_value());
+  CHECK(f.engine->sessions().list(f.engine->root().string()).empty());
+  // Neither does compaction write it, nor anything else that saves sessions.
+  CHECK(f.engine->compact(session, ModelRef{"p", "small"}, CancelToken()).status == AgentOutcome::Status::Completed);
+  f.engine->sessions().save(session);
+  CHECK_EQ(files(), std::size_t(0));
+
+  // Switched off, all of it is saved; switched on again, all of it is gone.
+  f.engine->setIncognito(session, false);
+  auto stored = f.engine->sessions().load(session.id);
+  CHECK(stored.has_value());
+  CHECK_EQ(stored->messages.size(), session.messages.size());
+  CHECK(!stored->incognito);
+  CHECK(f.engine->run(session, "and on", "build", ModelRef{"p", "small"}, rec, CancelToken()).status == AgentOutcome::Status::Completed);
+  CHECK_EQ(f.engine->sessions().load(session.id)->messages.size(), session.messages.size());
+  f.engine->setIncognito(session, true);
+  CHECK_EQ(files(), std::size_t(0));
+  CHECK(f.engine->run(session, "off the record", "build", ModelRef{"p", "small"}, rec, CancelToken()).status == AgentOutcome::Status::Completed);
+  CHECK_EQ(files(), std::size_t(0));
+
+  // Nothing is saved of an empty session, whichever way it is switched.
+  Session fresh = Session::create(f.engine->root().string());
+  f.engine->setIncognito(fresh, true);
+  f.engine->setIncognito(fresh, false);
+  CHECK_EQ(files(), std::size_t(0));
+
+  // The prompts as typed, without what hermit added to the conversation.
+  Session typed = Session::create("/proj");
+  typed.messages.push_back(Message{Role::User, "look at @a.txt\n\n<file>x</file>", {}, {}, {}, Json::object().set("display", " look at @a.txt ")});
+  typed.messages.push_back(Message{Role::Assistant, "ok", {}, {}, {}, {}});
+  typed.messages.push_back(Message{Role::User, "[hermit] bg1 ended", {}, {}, {}, Json::object().set("notice", "bg1 ended")});
+  typed.messages.push_back(Message{Role::User, "thanks", {}, {}, {}, {}});
+  const auto prompts = Engine::promptsOf(typed);
+  CHECK_EQ(prompts.size(), std::size_t(2));
+  CHECK_EQ(prompts.at(0), std::string("look at @a.txt"));
+  CHECK_EQ(prompts.at(1), std::string("thanks"));
 }
 
 TEST(engine_run_hands_follow_ups_to_the_model_between_steps) {

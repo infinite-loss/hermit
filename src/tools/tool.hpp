@@ -1,6 +1,7 @@
 // Tool abstraction (Command pattern) and the registry that owns the tools.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,6 +58,9 @@ struct ToolContext {
   bool vision = false;               // the model accepts images
   SubagentRunner* subagents = nullptr;  // nullptr: sub-agents are not available
   BackgroundJobs* jobs = nullptr;       // nullptr: commands cannot run in the background
+  // True while a message of the user waits that the model should read now. A
+  // tool that is waiting for a command then stops waiting (ToolResult::yielded).
+  std::function<bool()> userWaiting;
   CancelToken cancel;
 };
 
@@ -67,6 +71,10 @@ struct ToolResult {
   std::string diff;   // unified diff for file modifications (UI only)
   std::vector<ImagePart> images;  // sent to the model after the text (vision models only)
   Json meta;                      // extra display data stored with the message (UI only)
+  // The tool stopped waiting for a command because the user sent a message.
+  // The calls that follow it in the same response are not run: they were
+  // written in the belief that this one had finished.
+  bool yielded = false;
 };
 
 class ToolError : public std::runtime_error {

@@ -3,7 +3,7 @@
 
     python3 scripts/mock_openai_server.py --port 8089 [--cert cert.pem --key key.pem] [--require-key sk-test]
 
-Prompts containing the words "bash", "write", "edit", "outside", "slow", "mcp" or "artifact"
+Prompts containing the words "bash", "write", "edit", "outside", "slow", "long", "mcp" or "artifact"
 trigger matching tool calls / behaviours; anything else gets a markdown answer.
 """
 import argparse, json, ssl, sys, time
@@ -87,6 +87,8 @@ def respond(body):
         return tool_call("read", {"filePath": "/etc/hostname"})
     if "slow" in prompt:
         return words("slow " * 120, 0.1)
+    if "long" in prompt:  # a command to queue a message behind, or to send one past
+        return tool_call("bash", {"command": "for i in $(seq 1 30); do echo tick $i; sleep 1; done", "description": "Count slowly"})
 
     def thinking_then_answer():
         yield chunk({"role": "assistant", "reasoning_content": "The user wants an overview. "})

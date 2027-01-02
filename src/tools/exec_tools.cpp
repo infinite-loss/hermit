@@ -146,27 +146,39 @@ class BashTool : public Tool {
       return result;
     }
     const int timeoutMs = static_cast<int>(std::clamp<std::int64_t>(args["timeout"].asInt(120000), 1000, 600000));
-    ProcessResult pr;
-    if (ctx.runner) {
-      try {
-        pr = ctx.runner->run(command, cwd, timeoutMs, ctx.cancel, 1u << 20);
-      } catch (const SandboxError& e) {
-        throw ToolError(e.what());
-      }
-    } else {
-      pr = runShell(command, cwd, timeoutMs, ctx.cancel, 1u << 20);
-    }
-    if (pr.cancelled) throw CancelledError();
+    // Run like a background command that this call waits for, so that it can
+    // be let go when the user wants the model's attention.
+    BackgroundJobs own;  // where background commands are not available: only to wait
+    BackgroundJobs& jobs = ctx.jobs ? *ctx.jobs : own;
+    const auto waited = jobs.runWaited(command, args["description"].asString(), cwd, ctx.runner, timeoutMs, ctx.cancel,
+                                       ctx.jobs ? ctx.userWaiting : nullptr);
+    using End = BackgroundJobs::Waited::End;
+    if (waited.end == End::Cancelled) throw CancelledError();
+    if (!waited.failure.empty()) throw ToolError(waited.failure);
 
-    std::string output = clipOutput(pr.output);
-    if (pr.truncated) output += "\n[output truncated at 1 MB]";
-    if (pr.timedOut) output += "\n[command timed out after " + std::to_string(timeoutMs / 1000) + "s and was terminated]";
-    else if (pr.exitCode != 0) output += "\n[exit code " + std::to_string(pr.exitCode) + "]";
-    if (str::trim(output).empty()) output = "(no output)";
+    std::string output;
+    if (waited.skipped) output = "[" + std::to_string(waited.skipped) + " bytes of older output were dropped]\n";
+    output += clipOutput(waited.output);
     ToolResult result;
     result.title = command;
+    if (waited.end == End::Detached) {
+      const std::string& id = waited.info.id;
+      result.title += " · moved to the background as " + id;
+      result.output = "[hermit] The user sent a message while this command was running, so it was moved to the background as " +
+                      id + ". It has NOT finished: it keeps running.";
+      if (!str::trim(output).empty()) result.output += "\nOutput so far:\n" + output;
+      result.output += "\n[Read the user's message first. If you still need the result of this command afterwards, wait for "
+                       "it with bash_output (id \"" + id + "\", with `wait`) before you rely on it; end it with bash_stop "
+                       "if it is no longer wanted.]";
+      result.meta = Json::object().set("job", id);
+      result.yielded = true;
+      return result;
+    }
+    if (waited.end == End::TimedOut) output += "\n[command timed out after " + std::to_string(timeoutMs / 1000) + "s and was terminated]";
+    else if (waited.info.exitCode != 0) output += "\n[exit code " + std::to_string(waited.info.exitCode) + "]";
+    if (str::trim(output).empty()) output = "(no output)";
     result.output = std::move(output);
-    result.isError = pr.timedOut || pr.exitCode != 0;
+    result.isError = waited.end == End::TimedOut || waited.info.exitCode != 0;
     return result;
   }
 };
@@ -179,7 +191,8 @@ class BashOutputTool : public Tool {
   std::string description() const override {
     return "Read what a background command (started by bash with `background`: true) has printed since you last read "
            "it, and whether it is still running. To wait for a command that should end (a build, a test run), set "
-           "`wait` instead of calling this over and over.";
+           "`wait` instead of calling this over and over. Also for a command that hermit moved to the background "
+           "because the user sent a message while it ran.";
   }
   Json parameters() const override {
     return schema::object({{"id", schema::prop("string", "Id of the background command, e.g. \"bg1\"")},
@@ -192,9 +205,16 @@ class BashOutputTool : public Tool {
     const std::string id = stringArg(args, {"id"});
     BackgroundJobs& jobs = jobsOf(ctx);
     const int waitMs = static_cast<int>(std::clamp<std::int64_t>(args["wait"].asInt(0), 0, 300)) * 1000;
-    auto reading = jobs.read(id, waitMs, ctx.cancel);
+    bool gaveUp = false;
+    auto reading = jobs.read(id, waitMs, ctx.cancel, ctx.userWaiting, &gaveUp);
     if (ctx.cancel.cancelled()) throw CancelledError();
-    return jobResult(requireJob(std::move(reading), id, jobs));
+    ToolResult result = jobResult(requireJob(std::move(reading), id, jobs));
+    if (gaveUp) {
+      result.output += "\n[hermit] Stopped waiting early because the user sent a message; the command is still running. "
+                       "Read the message first.";
+      result.yielded = true;
+    }
+    return result;
   }
 };
 

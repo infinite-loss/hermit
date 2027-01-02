@@ -3,6 +3,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,12 +42,16 @@ struct ArtifactContent {
 };
 
 // Thread-safe. One session is open at a time; its artifacts live in
-// <dir>/<session id>/ (index.json plus one file per version, owner-only).
+// <dir>/<session id>/ (index.json plus one file per version, owner-only), or
+// in memory only when the session is not to be kept on disk (incognito).
 class ArtifactStore {
  public:
   explicit ArtifactStore(fs::path dir) : dir_(std::move(dir)) {}
 
-  void open(const std::string& sessionId);
+  void open(const std::string& sessionId, bool persistent = true);
+  // Moves the artifacts of the open session from the disk into memory (false)
+  // or back (true). Throws when that fails; nothing is lost then.
+  void setPersistent(bool persistent);
   // Adds a new artifact, or a new version when `id` names an existing one.
   // `version.version`, `createdMs` and `bytes` are filled in. Throws std::runtime_error.
   Artifact publish(const std::string& id, ArtifactVersion version, const std::string& content);
@@ -67,6 +72,8 @@ class ArtifactStore {
   fs::path dir_;
   mutable std::mutex mutex_;
   std::string sessionId_;
+  bool persistent_ = true;
+  std::map<std::string, std::string> memory_;  // "<id>.<version>" -> content, while not persistent
   std::vector<Artifact> artifacts_;
   std::function<void(const Artifact&)> onPublish_;
 };

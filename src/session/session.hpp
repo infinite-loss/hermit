@@ -19,6 +19,9 @@ struct Session {
   std::int64_t updatedMs = 0;
   Usage lastUsage;  // of the most recent completion (context size)
   std::vector<Message> messages;
+  // Nothing of the session is kept on disk: SessionStore::save() leaves it
+  // out. Switched with Engine::setIncognito(); not part of the stored form.
+  bool incognito = false;
 
   Json toJson() const;
   static Session fromJson(const Json& j);
@@ -37,7 +40,7 @@ class SessionStore {
  public:
   explicit SessionStore(fs::path dir) : dir_(std::move(dir)) {}
 
-  void save(const Session& session) const;  // atomic, mode 0600
+  void save(const Session& session) const;  // atomic, mode 0600; does nothing for an incognito session
   std::optional<Session> load(const std::string& id) const;
   // Sessions of one project directory, most recently updated first.
   std::vector<SessionInfo> list(const std::string& directory) const;

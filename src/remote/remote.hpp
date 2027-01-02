@@ -29,6 +29,7 @@ struct RemoteOptions {
   std::optional<std::string> bind;  // overrides config "remote.bind"
   std::optional<int> port;          // overrides config "remote.port"
   bool noAuth = false;              // overrides config "remote.auth"
+  bool incognito = false;           // start with a session that is not saved
 };
 
 class RemoteApp : private PermissionPrompter {
@@ -92,6 +93,7 @@ class RemoteApp : private PermissionPrompter {
   void workerLoop();
   void finishJob(const Job& job, const AgentOutcome& outcome);
   std::vector<UserInput> takeQueued();
+  bool sendNowWanted();
   Reply ask(const PermissionRequest& request) override;
 
   // --- conversation (mutex_ held)
@@ -155,7 +157,11 @@ class RemoteApp : private PermissionPrompter {
   Usage usage_;
   ModelRef model_;
   std::size_t agentIndex_ = 0;
-  std::vector<std::string> history_;
+  std::vector<std::string> history_;       // what the browsers recall with the arrow keys
+  std::vector<std::string> savedHistory_;  // what is saved of it: without incognito prompts
+  // Incognito mode, as in the terminal UI: the open session (Session::incognito),
+  // its artifacts and the prompts typed in it are not kept on disk.
+  bool incognito_ = false;
 
   bool busy_ = false;
   bool compacting_ = false;
@@ -164,6 +170,9 @@ class RemoteApp : private PermissionPrompter {
   std::int64_t runStartMs_ = 0;
   std::int64_t genTokens_ = 0, genMs_ = 0;
   std::deque<Job> queue_;
+  // The model is to read the queued prompts now, not after the command it is
+  // waiting for (that one moves to the background). Until they are taken.
+  bool sendNow_ = false;
   std::vector<std::shared_ptr<PendingPermission>> permissions_;
 
   std::map<std::string, std::vector<std::string>> discovered_;  // provider -> model ids

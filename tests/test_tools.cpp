@@ -1,3 +1,4 @@
+#include <atomic>
 #include <thread>
 
 #include "fakes.hpp"
@@ -282,6 +283,109 @@ TEST(bash_tool_starts_reads_and_stops_background_commands) {
   f.perms.setRules(Ruleset::fromJson(Json::parse(R"({"bash": {"*": "allow", "rm *": "deny"}})")));
   CHECK(f.error("bash", R"({"command":"rm -rf x","background":true})").find("DENIED") == 0);
   CHECK_EQ(jobs.list().size(), std::size_t(3));
+}
+
+TEST(a_waited_command_can_move_to_the_background) {
+  test::TempDir tmp;
+  BackgroundJobs jobs;
+  using End = BackgroundJobs::Waited::End;
+  int changes = 0;
+  std::mutex m;
+  jobs.setOnChange([&] {
+    std::lock_guard lock(m);
+    ++changes;
+  });
+  auto changed = [&] {
+    std::lock_guard lock(m);
+    return changes;
+  };
+
+  // Waited for to the end, it leaves nothing behind and never was a background command.
+  auto done = jobs.runWaited("echo hi; exit 4", "", tmp.path(), nullptr, 5000, CancelToken(), [] { return false; });
+  CHECK(done.end == End::Exited);
+  CHECK_EQ(done.info.exitCode, 4);
+  CHECK_EQ(done.output, std::string("hi\n"));
+  CHECK(done.info.id.empty());
+  auto slow = jobs.runWaited("echo a; sleep 30", "", tmp.path(), nullptr, 300, CancelToken(), nullptr);
+  CHECK(slow.end == End::TimedOut);
+  CHECK_EQ(slow.output, std::string("a\n"));
+  CancelToken cancelled;
+  cancelled.cancel();
+  CHECK(jobs.runWaited("sleep 30", "", tmp.path(), nullptr, 60000, cancelled, nullptr).end == End::Cancelled);
+  CHECK(jobs.list().empty());
+  CHECK(jobs.takeEnded().empty());
+  CHECK_EQ(changed(), 0);
+
+  // Let go of: it gets an id, keeps running and is read like any other background command.
+  std::atomic<bool> wanted{false};
+  std::thread typing([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    wanted = true;
+  });
+  const std::int64_t before = nowMs();
+  auto moved = jobs.runWaited("echo one; sleep 1.2; echo two; exit 3", "build", tmp.path(), nullptr, 60000, CancelToken(),
+                              [&] { return wanted.load(); });
+  typing.join();
+  CHECK(moved.end == End::Detached);
+  CHECK(nowMs() - before < 1000);
+  CHECK_EQ(moved.info.id, std::string("bg1"));
+  CHECK(moved.info.running);
+  CHECK_EQ(moved.output, std::string("one\n"));
+  CHECK_EQ(jobs.runningCount(), std::size_t(1));
+  CHECK_EQ(jobs.list().at(0).description, std::string("build"));
+  CHECK_EQ(changed(), 1);
+  auto rest = jobs.read("bg1", 5000, CancelToken());
+  CHECK(!rest->info.running);
+  CHECK_EQ(rest->info.exitCode, 3);
+  CHECK_EQ(rest->output, std::string("two\n"));  // only what came after it was let go
+
+  // A wait for a background command ends the same way.
+  const std::string server = jobs.start("sleep 30", "", tmp.path(), nullptr);
+  bool gaveUp = false;
+  auto reading = jobs.read(server, 20000, CancelToken(), [] { return true; }, &gaveUp);
+  CHECK(gaveUp && reading->info.running);
+
+  // Where no more may run in the background, the command is waited for after all.
+  for (std::size_t i = 1; i < BackgroundJobs::kMaxRunning; ++i) jobs.start("sleep 30", "", tmp.path(), nullptr);
+  auto kept = jobs.runWaited("sleep 0.3; echo end", "", tmp.path(), nullptr, 5000, CancelToken(), [] { return true; });
+  CHECK(kept.end == End::Exited);
+  CHECK_EQ(kept.output, std::string("end\n"));
+  jobs.stopAll();
+}
+
+TEST(bash_tools_stop_waiting_when_the_user_wants_to_be_read_now) {
+  Fixture f;
+  BackgroundJobs jobs;
+  f.ctx.jobs = &jobs;
+  bool now = false;
+  f.ctx.userWaiting = [&] { return now; };
+  CHECK_EQ(f.run("bash", R"({"command":"echo quick"})").output, std::string("quick\n"));  // nobody asked
+
+  now = true;
+  ToolResult moved = f.run("bash", R"({"command":"echo compiling; sleep 30","description":"build"})");
+  CHECK(moved.yielded);
+  CHECK(!moved.isError);
+  CHECK(moved.output.find("moved to the background as bg1") != std::string::npos);
+  CHECK(moved.output.find("It has NOT finished") != std::string::npos);
+  CHECK(moved.output.find("bash_output (id \"bg1\"") != std::string::npos);
+  CHECK_EQ(moved.meta["job"].asString(), std::string("bg1"));
+  CHECK_EQ(moved.title, std::string("echo compiling; sleep 30 · moved to the background as bg1"));
+  CHECK_EQ(jobs.runningCount(), std::size_t(1));
+
+  ToolResult waiting = f.run("bash_output", R"({"id":"bg1","wait":300})");
+  CHECK(waiting.yielded);
+  CHECK(waiting.output.find("bg1 is still running") == 0);
+  CHECK(waiting.output.find("Stopped waiting early because the user sent a message") != std::string::npos);
+  now = false;
+  CHECK(!f.run("bash_output", R"({"id":"bg1"})").yielded);
+  jobs.stopAll();
+
+  // Without background commands (the orchestrate agent) there is nowhere to move it to.
+  f.ctx.jobs = nullptr;
+  now = true;
+  ToolResult plain = f.run("bash", R"({"command":"sleep 0.2; echo waited"})");
+  CHECK(!plain.yielded);
+  CHECK_EQ(plain.output, std::string("waited\n"));
 }
 
 TEST(bash_tool_runs_and_reports_failures) {

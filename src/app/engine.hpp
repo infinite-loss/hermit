@@ -27,6 +27,8 @@ class Engine {
  public:
   // Hands over what the user sent since it was last asked (see Engine::run).
   using InputSource = std::function<std::vector<UserInput>()>;
+  // True while such a message waits that the user wants read at once (see Engine::run).
+  using InputSignal = std::function<bool()>;
   // Factory for LLM clients; replaceable in tests.
   using ClientFactory = std::function<std::unique_ptr<LlmClient>(const ProviderConfig&)>;
 
@@ -54,6 +56,13 @@ class Engine {
   // Starts connecting the configured MCP servers in the background.
   void startMcp();
   const SessionStore& sessions() const { return sessions_; }
+  // Incognito: nothing of the session is kept on disk. Switching it on removes
+  // what was saved of the session so far, switching it off saves it again.
+  // Throws when the saved session cannot be removed (it then stays as it was).
+  void setIncognito(Session& session, bool on);
+  // The prompts of a session as the user typed them, for taking them out of
+  // the saved prompt history when the session becomes incognito.
+  static std::vector<std::string> promptsOf(const Session& session);
 
   // defaults < config < agent < model
   Ruleset rulesFor(const std::string& agentName, const ModelRef& model) const;
@@ -70,10 +79,12 @@ class Engine {
   // are images that come with the message (dropped for models without vision).
   // `followUps` is asked between the steps of the run for messages the user sent
   // in the meantime; the model gets them with its next request instead of after
-  // the run. The orchestrate agent does not ask: its sub-agents have fixed jobs.
+  // the run. While `sendNow` is true, a command the model waits for is moved
+  // to the background so that the step ends and the messages are taken. The
+  // orchestrate agent does not ask: its sub-agents have fixed jobs.
   AgentOutcome run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
                    AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments = {},
-                   const InputSource& followUps = nullptr);
+                   const InputSource& followUps = nullptr, const InputSignal& sendNow = nullptr);
   // Replaces the history with a model-written summary. Runs do this by
   // themselves when the context fills up (config "compaction").
   AgentOutcome compact(Session& session, const ModelRef& model, const CancelToken& cancel);

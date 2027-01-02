@@ -221,7 +221,7 @@ Message Engine::userMessage(const std::string& text, std::vector<ImagePart> atta
 
 AgentOutcome Engine::run(Session& session, const std::string& userText, const std::string& agentName, const ModelRef& model,
                          AgentListener& listener, const CancelToken& cancel, std::vector<ImagePart> attachments,
-                         const InputSource& followUps) {
+                         const InputSource& followUps, const InputSignal& sendNow) {
   const bool vision = supportsImages(model);
   session.messages.push_back(userMessage(userText, std::move(attachments), vision));
   if (session.title.empty()) {
@@ -256,6 +256,7 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
       for (auto& input : followUps()) messages.push_back(userMessage(input.text, std::move(input.attachments), vision));
       return messages;
     };
+  if (followUps) options.inputWaiting = sendNow;
 
   AgentOutcome outcome;
   try {
@@ -286,6 +287,28 @@ AgentOutcome Engine::run(Session& session, const std::string& userText, const st
   session.updatedMs = nowMs();
   options.checkpoint(session);
   return outcome;
+}
+
+void Engine::setIncognito(Session& session, bool on) {
+  if (on) {
+    std::error_code ec;
+    const fs::path file = paths_.sessionsDir() / (session.id + ".json");
+    if (Session::validId(session.id) && fs::exists(file, ec) && !sessions_.remove(session.id))
+      throw std::runtime_error("could not remove the saved session " + file.string());
+    session.incognito = true;
+  } else {
+    session.incognito = false;
+    if (!session.messages.empty()) sessions_.save(session);
+  }
+}
+
+std::vector<std::string> Engine::promptsOf(const Session& session) {
+  std::vector<std::string> prompts;
+  for (const auto& m : session.messages) {
+    if (m.role != Role::User || m.meta["notice"].isString()) continue;
+    prompts.push_back(str::trim(m.meta["display"].isString() ? m.meta["display"].asString() : m.content));
+  }
+  return prompts;
 }
 
 std::int64_t Engine::contextWindow(const ModelRef& model) const {

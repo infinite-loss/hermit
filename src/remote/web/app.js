@@ -885,6 +885,7 @@ function renderState() {
   const tint = agentColor(st.agent);
   document.documentElement.style.setProperty('--tint', tint);
   $('session-title').textContent = st.session.title || 'New session';
+  $('badge-incognito').hidden = !st.incognito;
   $('btn-agent').textContent = st.agent;
   const model = $('btn-model');
   model.textContent = st.model ? st.modelName : 'no model';
@@ -906,7 +907,12 @@ function renderState() {
     const clear = h('button', { type: 'button', text: 'clear' });
     clear.addEventListener('click', () => act(api.post('/api/queue/clear')));
     const label = h('span', { text: 'queued ' + st.queue.length + ':', title: 'The model gets this with its next step: after the tool call or response it is busy with' });
-    el.queue.append(label, h('span', { class: 'q-text', text: st.queue.map((q) => q.text.split('\n')[0]).join('  ·  ') }), clear);
+    // Not after the command the model is waiting for: that one moves to the background.
+    const now = st.busy && !st.sendNow ? h('button', { type: 'button', class: 'q-now', text: 'send now',
+      title: 'Do not wait for the command the model is running: it moves to the background and the model reads this at once (enter on the empty prompt, or ctrl+enter)' }) : null;
+    if (now) now.addEventListener('click', sendQueuedNow);
+    el.queue.append(label, h('span', { class: 'q-text', text: st.queue.map((q) => q.text.split('\n')[0]).join('  ·  ') }),
+      st.sendNow ? h('span', { text: 'sending now…' }) : now, clear);
   }
 
   // todo list
@@ -1474,6 +1480,20 @@ function openConnect() {
   url.focus();
 }
 
+// ------------------------------------------------------------- incognito
+
+// The session is either on the disk of the machine that runs hermit or it is
+// not: switching incognito on takes away what was saved of it, off saves it all.
+async function toggleIncognito() {
+  let done;
+  try { done = await api.post('/api/incognito', { on: !(S.state && S.state.incognito) }); } catch (e) { toast(e.message, 'error'); return; }
+  if (!done.changed) return;
+  if (!done.incognito) toast(done.hadMessages ? 'Incognito off: this session is saved again' : 'Incognito off: sessions are saved again');
+  else toast(done.hadMessages ? 'Incognito on: this session was removed from the disk and is not saved until you turn it off with /incognito'
+    : 'Incognito on: sessions and prompts are not saved until you turn it off with /incognito', 'warning');
+}
+$('badge-incognito').addEventListener('click', toggleIncognito);
+
 // --------------------------------------------------------------- commands
 
 const DETAIL_NAMES = ['Thinking and tool calls folded into summaries', 'Showing thinking and tool calls', 'Showing full tool output'];
@@ -1493,6 +1513,7 @@ const COMMANDS = [
     else openArtifact(S.artifacts[S.artifacts.length - 1].id);
   } },
   { name: 'compact', desc: 'Summarise the session to free up context', run: () => act(api.post('/api/compact')) },
+  { name: 'incognito', desc: 'Keep this session off the disk (again to save it after all)', run: toggleIncognito },
   { name: 'details', desc: 'Cycle activity view: summary / tool calls / full output', run: () => {
     UI.details = (UI.details + 1) % 3;
     store.set('details', UI.details);
@@ -1522,7 +1543,7 @@ const COMMANDS = [
 
 function openPalette() {
   const keys = [
-    ['Send message', 'enter'], ['Insert newline', 'shift+enter'], ['Switch agent', 'tab'], ['Interrupt the agent', 'esc esc'],
+    ['Send message', 'enter'], ['Send now, past a running command', 'ctrl+enter'], ['Insert newline', 'shift+enter'], ['Switch agent', 'tab'], ['Interrupt the agent', 'esc esc'],
     ['Mention a file', '@'], ['Previous prompts', '↑ · ↓'], ['Attach an image', 'paste · drop'], ['Sessions', 'ctrl+b'], ['This list', 'ctrl+k'],
   ];
   openPicker({
@@ -1570,10 +1591,17 @@ function attachFiles(files) {
   }
 }
 
-async function sendPrompt(text) {
+// What is queued goes to the model now: a command it is waiting for moves to the background.
+function sendQueuedNow() {
+  const st = S.state;
+  if (!st || !st.busy || !st.queue.length || st.sendNow) return;
+  act(api.post('/api/queue/send-now').then(() => toast('Sending now: a command the model is waiting for moves to the background')));
+}
+
+async function sendPrompt(text, now) {
   const images = UI.attachments.map((a) => ({ name: a.name, data: a.data }));
   try {
-    await api.post('/api/prompt', { text, images });
+    await api.post('/api/prompt', { text, images, now: !!now });
   } catch (e) {
     toast(e.message, 'error');
     return false;
@@ -1590,9 +1618,10 @@ function findCommand(name) {
   return COMMANDS.find((c) => c.name === name || (c.aliases || []).includes(name));
 }
 
-async function submit() {
+// `now`: ctrl+enter, for a message the model should read without waiting for its command.
+async function submit(now) {
   const text = el.input.value.trim();
-  if (!text && !UI.attachments.length) return;
+  if (!text && !UI.attachments.length) { sendQueuedNow(); return; }
   if (text.startsWith('/') && !text.includes('\n')) {
     const name = text.slice(1).split(' ')[0];
     const command = findCommand(name);
@@ -1614,7 +1643,7 @@ async function submit() {
   UI.historyIndex = -1;
   autosize();
   hidePopup();
-  if (!(await sendPrompt(text)) && !el.input.value) {
+  if (!(await sendPrompt(text, now)) && !el.input.value) {
     el.input.value = text;  // keep what could not be sent
     autosize();
   }
@@ -1720,9 +1749,9 @@ el.input.addEventListener('keydown', (e) => {
     }
     if (e.key === 'Escape') { hidePopup(); e.preventDefault(); e.stopPropagation(); return; }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
-    submit();
+    submit(e.ctrlKey);
     return;
   }
   if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {

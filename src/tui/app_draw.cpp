@@ -124,6 +124,7 @@ void App::drawHeader() {
   }
   if (const SandboxConfig& sb = engine_.config().sandbox; sb.enabled)
     right = std::string(sb.network ? "⬡ sandbox+net" : "⬡ sandbox") + (right.empty() ? "" : "  ") + right;
+  if (incognito_) right = std::string("◌ incognito") + (right.empty() ? "" : "  ") + right;
   const int rightW = utf8::width(right);
   int cx = screen_.put(2, 0, "# ", fgStyle(theme_->textMuted));
   screen_.put(cx, 0, utf8::truncate(title_.empty() ? "New session" : title_, std::max(8, W - rightW - 8)), fgStyle(theme_->text).withBold());
@@ -261,17 +262,21 @@ void App::drawFooter() {
     else if (escArmedAt_ != 0) cx = screen_.put(cx + 2, y, "esc again to interrupt", fgStyle(theme_->warning));
     else cx = screen_.put(cx + 2, y, "esc interrupt", muted);
     std::size_t queued = 0;
+    bool sendNow = false;
     {
       std::lock_guard lock(queuedMutex_);
       queued = queued_.size();
+      sendNow = sendNow_;
     }
-    if (queued) cx = screen_.put(cx + 2, y, std::to_string(queued) + " queued", muted);
+    if (queued) cx = screen_.put(cx + 2, y, std::to_string(queued) + (sendNow ? " queued, sending now" : " queued · enter sends now"), muted);
   } else if (leader_) {
     cx = screen_.put(cx, y, "ctrl+x", fgStyle(theme_->primary).withBold());
-    cx = screen_.put(cx + 1, y, "n new · l sessions · m models · a agents · t themes · c compact · j jobs · h help · q quit", muted, W - cx - 3);
+    cx = screen_.put(cx + 1, y, "n new · l sessions · m models · a agents · t themes · c compact · j jobs · i incognito · h help · q quit", muted, W - cx - 3);
   } else {
     cx = screen_.put(cx, y, utf8::truncate(shortPath(engine_.root()), std::max(10, W / 2)), muted);
   }
+  // Also here: the home screen has no header.
+  if (!leader_ && incognito_) cx = screen_.put(cx + 2, y, "◌ incognito: not saved", fgStyle(theme_->warning));
   if (!leader_)
     if (const std::size_t jobs = engine_.jobs().runningCount())
       cx = screen_.put(cx + 2, y, std::to_string(jobs) + " in background (/jobs)", fgStyle(theme_->warning));

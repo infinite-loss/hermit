@@ -111,6 +111,7 @@ kbd {
 .chip-btn:hover { border-color: var(--border-active); color: var(--text); background: var(--element); }
 .badge { color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 45%, transparent); border-radius: var(--radius); padding: 0 8px; }
 .badge.net { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.badge.incognito { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); background: none; font: inherit; cursor: pointer; }
 /* Only there while the connection to hermit is down. */
 .conn { display: inline-flex; align-items: center; gap: 6px; color: var(--error); }
 .conn i { width: 8px; height: 8px; border-radius: 50%; background: var(--error); animation: blink 1s steps(2) infinite; }
@@ -371,6 +372,7 @@ body.hide-thinking .reasoning { display: none; }
 .queue .q-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--text); }
 .queue button { color: var(--muted); text-decoration: underline dotted; flex: none; }
 .queue button:hover { color: var(--error); }
+.queue button.q-now:hover { color: var(--text); }
 
 .permission {
   border: 1px solid var(--warning); border-radius: 6px; background: var(--panel); padding: 10px 12px;

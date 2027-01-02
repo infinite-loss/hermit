@@ -43,14 +43,33 @@ class BackgroundJobs {
   // Throws std::runtime_error when too many are running already.
   std::string start(const std::string& command, const std::string& description, const fs::path& cwd, CommandRunner* runner);
 
+  // How a command that was waited for (runWaited) came back.
+  struct Waited {
+    enum class End { Exited, TimedOut, Cancelled, Detached } end = End::Exited;
+    JobInfo info;             // Detached: with the id the command has from now on
+    std::string output;       // what it printed so far, as far as it is still buffered
+    std::size_t skipped = 0;  // bytes before that which were dropped
+    std::string failure;      // why it could not be run at all (e.g. the sandbox did not start)
+  };
+  // Runs a command in the foreground: returns when it ended, `timeoutMs`
+  // passed or `cancel` fired (both terminate it). Unlike a plain foreground
+  // command it can be let go: once `detach` (asked about ten times a second,
+  // may be empty) returns true it becomes a background command like one that
+  // start() began, and the call returns while it keeps running. Until then it
+  // has no id and is not part of list(), runningCount() or takeEnded().
+  Waited runWaited(const std::string& command, const std::string& description, const fs::path& cwd, CommandRunner* runner,
+                   int timeoutMs, const CancelToken& cancel, const std::function<bool()>& detach);
+
   struct Reading {
     JobInfo info;
     std::string output;       // what arrived since the previous reading
     std::size_t skipped = 0;  // bytes before it that were dropped unread
   };
   // Waits up to `waitMs` for the command to end, then returns what is new.
-  // nullopt: no such command.
-  std::optional<Reading> read(const std::string& id, int waitMs, const CancelToken& cancel);
+  // The wait also ends when `giveUp` (may be empty) returns true; `gaveUp`
+  // then tells. nullopt: no such command.
+  std::optional<Reading> read(const std::string& id, int waitMs, const CancelToken& cancel,
+                              const std::function<bool()>& giveUp = nullptr, bool* gaveUp = nullptr);
   // Terminates the command (its whole process group) and returns its last output.
   std::optional<Reading> stop(const std::string& id);
   // The same from the user interface: the model has not seen this end, so
@@ -77,9 +96,13 @@ class BackgroundJobs {
     std::size_t base = 0;     // position of buffer[0] in the whole output
     std::size_t readPos = 0;  // position up to which the output was read
     bool endSeen = false;
+    bool foreground = false;  // somebody waits for it in runWaited(): not a background command (yet)
+    std::string failure;
     CancelToken cancel;
     std::thread thread;
   };
+  void launchLocked(const std::shared_ptr<Job>& job, const fs::path& cwd, CommandRunner* runner);
+  std::size_t runningLocked() const;
   Reading readLocked(Job& job);
   std::shared_ptr<Job> findLocked(const std::string& id) const;
   void changed();

@@ -59,6 +59,9 @@ fs::path SessionStore::pathFor(const std::string& id) const {
 }
 
 void SessionStore::save(const Session& session) const {
+  // Here rather than at the callers: whatever saves sessions, now or later,
+  // cannot write one that was promised to stay off the disk.
+  if (session.incognito) return;
   std::error_code ec;
   fs::create_directories(dir_, ec);
   ::chmod(dir_.c_str(), 0700);

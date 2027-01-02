@@ -29,6 +29,7 @@ struct AppOptions {
   std::string initialPrompt;    // submit immediately
   std::string model;            // "provider/model" override
   std::string agent;
+  bool incognito = false;       // start with a session that is not saved
 };
 
 class App : private PermissionPrompter {
@@ -93,6 +94,8 @@ class App : private PermissionPrompter {
   void startNextQueued(const AgentOutcome& outcome);
   void addUserBlock(const std::string& text);
   std::vector<UserInput> takeQueued();
+  bool sendNowWanted();
+  void sendQueuedNow();
   void interrupt();
   void newSession();
   void openSession(const std::string& id);
@@ -107,6 +110,7 @@ class App : private PermissionPrompter {
   void onMcpChanged();
   void startConnect();
   void compact();
+  void toggleIncognito();
   void exportTranscript();
   void reloadConfig();
   void fetchModels();
@@ -148,6 +152,11 @@ class App : private PermissionPrompter {
   SelectDialog* modelDialog_ = nullptr;
 
   Session session_;
+  // Incognito mode: the session is not kept on disk (Session::incognito), nor
+  // are the prompts typed in it. It stays on for new sessions until it is
+  // switched off or a saved session is opened.
+  bool incognito_ = false;
+  std::vector<std::string> savedHistory_;  // the prompt history as it is saved: without incognito prompts
   std::string title_;
   Usage usage_;
   ModelRef model_;
@@ -170,6 +179,9 @@ class App : private PermissionPrompter {
   // (on the worker thread), hence the lock.
   std::mutex queuedMutex_;
   std::deque<std::string> queued_;
+  // Enter on the empty prompt: the model is to read what is queued now, not
+  // after the command it is waiting for (that one moves to the background).
+  bool sendNow_ = false;
   std::thread worker_;
   std::vector<std::thread> background_;
   CancelToken shutdown_;

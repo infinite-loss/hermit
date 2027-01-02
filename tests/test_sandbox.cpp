@@ -142,8 +142,10 @@ TEST(bash_tool_uses_the_runner_and_stays_in_the_mount) {
   ctx.root = tmp.path();
   ctx.runner = &runner;
   ToolResult r = tools.find("bash")->execute(Json::parse(R"({"command": "echo hi"})"), ctx);
-  CHECK_EQ(r.output, std::string("from-sandbox"));
+  // Waited for like a background command, so that it can become one.
+  CHECK_EQ(r.output, std::string("from-sandbox\n"));
   CHECK_EQ(runner.calls.size(), std::size_t(1));
+  CHECK_EQ(runner.calls[0].first, std::string("stream: echo hi"));
   CHECK_EQ(runner.calls[0].second, tmp.path());
   CHECK_THROWS(tools.find("bash")->execute(Json::parse(R"({"command": "ls", "workdir": "/"})"), ctx));
 }

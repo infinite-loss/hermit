@@ -21,6 +21,12 @@ const char* kLengthNudge =
     "next concrete step and take it now with a tool call (write or edit a file in parts, run a command), then "
     "continue step by step.";
 
+// The answer to the tool calls of a response that are not started any more
+// because the user sent a message to be read now.
+const char* kNotRunAfterYield =
+    "[hermit] Not run: the user sent a message and wants you to read it before anything else happens. Read it first, "
+    "then make this call again if it is still needed.";
+
 // How often in a row a response that looks like a tool call the endpoint failed
 // to deliver is answered with the list of tools before it is taken as it is.
 constexpr int kMaxLostCallRecoveries = 2;
@@ -94,6 +100,7 @@ class Agent::Subagents : public SubagentRunner {
     o.systemPrompt += std::string(o.systemPrompt.empty() ? "" : "\n\n") + "<role>\n" + kSubagentRole + "\n</role>";
     o.shouldStop = nullptr;
     o.pendingInput = nullptr;  // what the user sends goes to the agent they talk to
+    o.inputWaiting = nullptr;  // letting go of a sub-agent's command would not get the message read any sooner
     o.reportEndedJobs = false;  // and so does news about what runs in the background
     o.checkpoint = nullptr;  // sub-agent conversations are not persisted
     Session session = Session::create(options_.root.string());
@@ -133,7 +140,7 @@ Json toolMeta(const ToolCall& call, const ToolResult& result) {
 }
 
 ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& options, AgentListener& listener,
-                              const CancelToken& cancel, int repeatCount) {
+                              const CancelToken& cancel, int repeatCount, const char* notRun) {
   ToolResult result;
   ToolContext ctx;
   ctx.root = options.root;
@@ -142,6 +149,7 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
   ctx.runner = options.runner;
   ctx.vision = options.vision;
   ctx.jobs = options.jobs;
+  ctx.userWaiting = options.inputWaiting;
   ctx.cancel = cancel;
   Subagents subagents(*this, options, listener, cancel);
   ctx.subagents = &subagents;
@@ -162,7 +170,9 @@ ToolResult Agent::executeCall(const ToolCall& call, const AgentRunOptions& optio
 
   result.title = summary;
   result.isError = true;
-  if (!tool) {
+  if (notRun) {
+    result.output = notRun;
+  } else if (!tool) {
     std::string names;
     for (const auto& spec : tools_.specs(permissions_.effective())) names += (names.empty() ? "" : ", ") + spec.name;
     result.output = "Unknown tool '" + call.name + "'. Available tools: " + names + ".";
@@ -385,6 +395,7 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
       return outcome;
     }
 
+    bool yielded = false;
     for (const auto& call : result.message.toolCalls) {
       Message toolMessage;
       toolMessage.role = Role::Tool;
@@ -393,6 +404,12 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
         // Every tool call needs an answer for the history to stay valid.
         toolMessage.content = "The tool call was cancelled by the user.";
         toolMessage.meta = Json::object().set("tool", call.name).set("error", true);
+      } else if (yielded || (options.inputWaiting && options.inputWaiting())) {
+        // Nothing new is started either: it would only be let go of at once.
+        yielded = true;
+        const ToolResult tr = executeCall(call, options, listener, cancel, 0, kNotRunAfterYield);
+        toolMessage.content = tr.output;
+        toolMessage.meta = toolMeta(call, tr);
       } else {
         const std::string signature = call.name + "\n" + call.arguments;
         repeats = signature == lastSignature ? repeats + 1 : 1;
@@ -401,6 +418,7 @@ AgentOutcome Agent::run(Session& session, const AgentRunOptions& options, AgentL
         toolMessage.content = tr.output;
         toolMessage.meta = toolMeta(call, tr);
         if (options.vision) toolMessage.images = std::move(tr.images);
+        yielded = tr.yielded;
       }
       session.messages.push_back(std::move(toolMessage));
     }

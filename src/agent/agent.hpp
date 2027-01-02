@@ -48,6 +48,10 @@ struct AgentRunOptions {
   // before every request to the model: the earliest a conversation can take a
   // message, since the tool calls of a response are answered first.
   std::function<std::vector<Message>()> pendingInput;
+  // True while such a message waits and the user wants it read now rather
+  // than after the command the model is waiting for: that command moves to
+  // the background and the rest of the response's tool calls are not run.
+  std::function<bool()> inputWaiting;
   std::function<void(const Session&)> checkpoint;  // persist after each step
   // Automatic compaction: when the last response used `compactAt` of the
   // context window (or the endpoint refuses a request as too long), the older
@@ -69,8 +73,9 @@ class Agent {
 
  private:
   class Subagents;
+  // `notRun`: the call is answered with this text instead of being executed.
   ToolResult executeCall(const ToolCall& call, const AgentRunOptions& options, AgentListener& listener, const CancelToken& cancel,
-                         int repeatCount);
+                         int repeatCount, const char* notRun = nullptr);
 
   LlmClient& client_;
   const ToolRegistry& tools_;

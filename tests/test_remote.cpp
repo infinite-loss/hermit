@@ -621,6 +621,125 @@ TEST(remote_hands_a_prompt_sent_during_a_run_to_the_model) {
   CHECK_EQ(c.get("/api/state").json()["state"]["queue"].size(), std::size_t(0));
 }
 
+TEST(remote_sends_a_queued_prompt_now_by_moving_the_command_to_the_background) {
+  Fixture f;
+  f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo started; sleep 30"})"), test::FakeLlm::call("bash_stop", R"({"id": "bg1"})", "c2"),
+                   test::FakeLlm::text("Stopped.")};
+  RemoteApp app(*f.engine, {});
+  Client c{app};
+  CHECK_EQ(c.post("/api/queue/send-now").status, 409);  // nothing runs
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "run the tests"})").status, 200);
+  auto toolRunning = [&] {
+    for (int i = 0; i < 1000; ++i) {
+      for (const auto& item : c.items())
+        if (item["kind"].asString() == "tool" && item["status"].asString() == "running") return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  };
+  CHECK(toolRunning());
+  CHECK_EQ(c.post("/api/queue/send-now").status, 409);  // nothing is queued
+  // Queued, it waits for the command like any follow-up.
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "stop, wrong branch"})").status, 200);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  Json state = c.get("/api/state").json()["state"];
+  CHECK_EQ(state["queue"].size(), std::size_t(1));
+  CHECK(!state["sendNow"].asBool());
+  CHECK(state["busy"].asBool());
+  CHECK_EQ(f.llm->requests.size(), std::size_t(1));
+  // Sent now, the command moves to the background and the model reads the message.
+  CHECK_EQ(c.post("/api/queue/send-now").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(f.llm->requests.size(), std::size_t(3));
+  const auto& second = f.llm->requests.at(1).messages;
+  CHECK_EQ(second.back().content, std::string("stop, wrong branch"));
+  CHECK(second.at(second.size() - 2).content.find("moved to the background as bg1") != std::string::npos);
+  CHECK(second.at(second.size() - 2).content.find("started\n") != std::string::npos);
+  state = c.get("/api/state").json();
+  CHECK(!state["state"]["sendNow"].asBool());
+  CHECK_EQ(state["jobs"].size(), std::size_t(1));
+  CHECK(state["jobs"].at(0)["stopped"].asBool());
+
+  // A prompt can also say so itself (ctrl+enter).
+  f.llm->script = {test::FakeLlm::call("bash", R"({"command": "sleep 30"})"), test::FakeLlm::call("bash_stop", R"({"id": "bg2"})", "c2"),
+                   test::FakeLlm::text("Stopped again.")};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "once more"})").status, 200);
+  CHECK(toolRunning());
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "no, stop", "now": true})").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(f.llm->requests.back().messages.at(f.llm->requests.back().messages.size() - 3).content, std::string("no, stop"));
+  CHECK_EQ(f.engine->jobs().runningCount(), std::size_t(0));
+}
+
+TEST(remote_incognito_keeps_the_session_its_artifacts_and_prompts_off_the_disk) {
+  Fixture f;
+  const fs::path data = f.tmp.path() / "data";
+  auto count = [&](const fs::path& dir) {
+    std::size_t n = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+      if (it->is_regular_file()) ++n;
+    return n;
+  };
+  auto savedHistory = [&] {
+    std::string all;
+    const Json state = f.engine->loadState();
+    for (const auto& h : state["history"].items()) all += h.asString() + "|";
+    return all;
+  };
+  f.llm->script = {test::FakeLlm::call("artifact", R"({"title": "Plan", "type": "markdown", "content": "# secret plan"})", "c1"), test::FakeLlm::text("Shown.")};
+  RemoteOptions options;
+  options.incognito = true;
+  RemoteApp app(*f.engine, options);
+  Client c{app};
+  CHECK(c.get("/api/state").json()["state"]["incognito"].asBool());
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "show me the secret plan"})").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(count(data / "sessions"), std::size_t(0));
+  CHECK_EQ(count(data / "artifacts"), std::size_t(0));
+  CHECK_EQ(savedHistory(), std::string());
+  CHECK_EQ(c.get("/api/sessions").json()["sessions"].size(), std::size_t(0));
+  // The browsers still have all of it: the artifact is served from memory, the prompt recalled.
+  Json state = c.get("/api/state").json();
+  CHECK_EQ(state["artifacts"].size(), std::size_t(1));
+  CHECK_EQ(c.get("/api/artifacts/a1/1?raw=1").body, std::string("# secret plan"));
+  CHECK_EQ(state["history"].size(), std::size_t(1));
+
+  // Off: everything of the session is saved. On again: everything is gone again.
+  Json off = c.post("/api/incognito", R"({"on": false})").json();
+  CHECK(off["changed"].asBool() && !off["incognito"].asBool() && off["hadMessages"].asBool());
+  CHECK_EQ(count(data / "sessions"), std::size_t(1));
+  CHECK_EQ(count(data / "artifacts"), std::size_t(2));  // the artifact and the index
+  CHECK_EQ(c.get("/api/artifacts/a1/1?raw=1").body, std::string("# secret plan"));
+  CHECK(!c.post("/api/incognito", R"({"on": false})").json()["changed"].asBool());
+  f.llm->script = {test::FakeLlm::text("Sure.")};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "a public question"})").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(savedHistory(), std::string("a public question|"));
+  CHECK(c.post("/api/incognito").json()["incognito"].asBool());  // without "on": the other way round
+  CHECK_EQ(count(data / "sessions"), std::size_t(0));
+  CHECK_EQ(count(data / "artifacts"), std::size_t(0));
+  CHECK_EQ(savedHistory(), std::string());  // its prompts leave the saved history too
+  CHECK_EQ(c.get("/api/artifacts/a1/1?raw=1").body, std::string("# secret plan"));
+
+  // The mode stays for new sessions and ends with a saved one.
+  CHECK_EQ(c.post("/api/session/new").status, 200);
+  CHECK(c.get("/api/state").json()["state"]["incognito"].asBool());
+  f.llm->script = {test::FakeLlm::text("Hello.")};
+  CHECK_EQ(c.post("/api/prompt", R"({"text": "hi"})").status, 200);
+  CHECK(c.waitIdle());
+  CHECK_EQ(count(data / "sessions"), std::size_t(0));
+  CHECK_EQ(c.post("/api/incognito", R"({"on": false})").status, 200);
+  const std::string saved = c.get("/api/state").json()["state"]["session"]["id"].asString();
+  CHECK_EQ(c.post("/api/incognito", R"({"on": true})").status, 200);
+  CHECK_EQ(c.post("/api/incognito", R"({"on": false})").status, 200);
+  CHECK_EQ(c.post("/api/session/new").status, 200);
+  CHECK_EQ(c.post("/api/incognito", R"({"on": true})").status, 200);
+  CHECK_EQ(c.post("/api/session/open", "{\"id\": \"" + saved + "\"}").status, 200);
+  CHECK(!c.get("/api/state").json()["state"]["incognito"].asBool());
+  CHECK_EQ(count(data / "sessions"), std::size_t(1));
+}
+
 TEST(remote_lists_and_stops_background_commands) {
   Fixture f;
   f.llm->script = {test::FakeLlm::call("bash", R"({"command": "echo up; sleep 30", "background": true})"), test::FakeLlm::text("It is running.")};

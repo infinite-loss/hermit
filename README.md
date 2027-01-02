@@ -35,12 +35,13 @@ Start `hermit` in a project directory and type `/connect`: enter the base URL
 an optional API key and a name. Then pick a model with `/models`.
 
 No model at hand? `python3 scripts/mock_openai_server.py` starts a scripted fake endpoint on
-`http://127.0.0.1:8089/v1` (prompts containing "bash", "write", "edit", "outside", "slow" or "artifact" trigger
+`http://127.0.0.1:8089/v1` (prompts containing "bash", "write", "edit", "outside", "slow", "long" or "artifact" trigger
 tool calls).
 
 ```sh
 hermit                        # terminal UI
 hermit -c                     # continue the latest session of this directory
+hermit --incognito            # a session that is not saved (also for run and remote; in the UIs: /incognito)
 hermit run "explain main.cpp" # one prompt, no UI; answer on stdout, tool log on stderr
 hermit run --yes "..."        # ...and approve anything that would ask
 hermit remote                 # web UI on port 9500 instead of the terminal UI (see "Remote control")
@@ -236,6 +237,11 @@ suit a dev server, a file watcher or a long build. For those the model sets `"ba
 returns at once with an id (`bg1`), the command keeps running, and the model reads what it printed with
 `bash_output` (optionally waiting for it to end) and ends it with `bash_stop`.
 
+- A command the model is waiting for in the foreground moves to the background when you *send a message now*
+  (see "Keys"): the call returns with the output so far and the id, the command keeps running, and the model
+  reads your message next. A `bash_output` that is waiting returns early the same way. Tool calls of the same
+  response that had not started are not run (they were written as if the command had finished); the model is
+  told and can make them again.
 - A command that fails right away (a typo, a port in use) is reported as an ordinary failed command.
 - If one ends while the model is not looking, or you stop it, the model is told with its next request.
 - `/jobs` (`ctrl+x j`, or the `◌ 1 in background` chip in the web interface) lists them; `enter` stops one,
@@ -418,22 +424,30 @@ files listed in `instructions`. `/init` asks the model to write one.
 | key                         | action                                         |
 |-----------------------------|------------------------------------------------|
 | `enter`                     | send (while the agent works: it reads the message after its current step) |
+| `enter` on the empty prompt | send what is queued now: a command the model waits for moves to the background |
 | `ctrl+j`, `alt+enter`       | newline (`shift+enter` where the terminal reports it) |
 | `tab` / `shift+tab`         | next / previous agent                          |
 | `esc` `esc`, `ctrl+c`       | interrupt the agent                            |
 | `ctrl+c`                    | clear input; quit when empty and idle          |
 | `ctrl+p`                    | command palette                                |
-| `ctrl+x` then `n l m a t c d e j h q` | new, sessions, models, agents, themes, compact, details, export, jobs, help, quit |
+| `ctrl+x` then `n l m a t c d i e j h q` | new, sessions, models, agents, themes, compact, details, incognito, export, jobs, help, quit |
 | `pgup` / `pgdn`, wheel      | scroll the conversation                        |
 | `↑` / `↓`                   | prompt history (at first / last line)          |
 | `@`                         | fuzzy file mention; the file is attached       |
-| `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /jobs /themes /compact /details /thinking /export /init /reload /help /exit` (`/quit`, `/q`) |
+| `/`                         | slash commands: `/new` (`/clear`) `/sessions /models /agents /connect /permissions /mcp /jobs /themes /compact /details /thinking /incognito /export /init /reload /help /exit` (`/quit`, `/q`) |
 | `ctrl+a e k u w`, `alt+b f d` | line editing                                 |
 
 A message you send while the agent is working does not wait for the run to end and does not interrupt it: it
 is queued, and the model gets it with its next request, i.e. as soon as the tool call or response it is busy
 with is done. (During a sub-agent's work that is when the `task` call returns; the orchestrate agent takes it
 after its run.) Interrupting drops what is still queued.
+
+A queued message waits for a running command, which is right for a follow-up ("then commit it") and wrong
+when the command is what you want to talk about ("stop, wrong directory"). For that, press `enter` again on the
+empty prompt (web interface: `send now` next to the queued message, or `ctrl+enter` to send a message that way
+directly): the command moves to the background as `bg1` and keeps running, and the model reads your message
+with its next request. It is told that the command has not finished; whether it waits for it, stops it or
+leaves it is up to what you wrote. See "Long runs".
 
 By default the model's thinking and tool calls between two messages are folded into one summary line
 (`▸ Thought, read 3 files, edited app.cpp, ran 2 commands`), so the conversation reads as what the model
@@ -456,6 +470,13 @@ tells you. `/details` (`ctrl+x d`) cycles: summaries → thinking and tool calls
   `$XDG_DATA_HOME/hermit/sessions/`. The directory and files use modes `0700`/`0600`, but they can contain
   prompts, responses, tool output, and images; protect sensitive conversations accordingly, including backups.
   The same goes for the artifacts of the web interface in `artifacts/` next to it.
+- **Incognito.** `/incognito` (`ctrl+x i`, `--incognito` on the command line) keeps the session off the disk:
+  no session file, no artifacts, and the prompts you type do not enter the saved prompt history. It is a
+  property of the session, and the disk always matches it: switching it on in the middle of a session *removes*
+  what was saved of that session so far (it stays open in memory), switching it off saves all of it. The mode
+  stays on for new sessions and ends when you open a saved one; an incognito session is gone when you leave it.
+  What it does not cover: the files the model writes in your project and the commands it runs, `/export`, the
+  patch of a failed orchestrate step in `.git/hermit/`, and whatever the model endpoint logs on its side.
 - Text from models, files and commands is stripped of terminal escape sequences before it is drawn. The web
   interface inserts it as text, never as HTML, under a content security policy without inline scripts.
 - Files are written atomically (temp file + rename), commands run in their own process group with a timeout

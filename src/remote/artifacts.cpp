@@ -302,10 +302,13 @@ void ArtifactStore::setOnPublish(std::function<void(const Artifact&)> callback) 
   onPublish_ = std::move(callback);
 }
 
-void ArtifactStore::open(const std::string& sessionId) {
+void ArtifactStore::open(const std::string& sessionId, bool persistent) {
   std::lock_guard lock(mutex_);
   sessionId_ = sessionId;
+  persistent_ = persistent;
+  memory_.clear();
   artifacts_.clear();
+  if (!persistent) return;  // such a session has nothing on disk
   try {
     const fs::path index = sessionDir() / "index.json";
     std::error_code ec;
@@ -332,6 +335,38 @@ void ArtifactStore::open(const std::string& sessionId) {
   } catch (const std::exception&) {
     artifacts_.clear();  // an unreadable index only loses the list, never a session
   }
+}
+
+void ArtifactStore::setPersistent(bool persistent) {
+  std::lock_guard lock(mutex_);
+  if (persistent == persistent_ || sessionId_.empty()) {
+    persistent_ = persistent;
+    return;
+  }
+  if (!persistent) {
+    std::map<std::string, std::string> loaded;
+    for (const auto& a : artifacts_)
+      for (const auto& v : a.versions) {
+        const std::string name = a.id + "." + std::to_string(v.version);
+        loaded[name] = fsutil::readFile(sessionDir() / name, 128u << 20);
+      }
+    std::error_code ec;
+    fs::remove_all(sessionDir(), ec);
+    if (ec) throw std::runtime_error("could not remove the saved artifacts in " + sessionDir().string());
+    memory_ = std::move(loaded);
+    persistent_ = false;
+    return;
+  }
+  if (!artifacts_.empty()) {
+    std::error_code ec;
+    fs::create_directories(sessionDir(), ec);
+    ::chmod(dir_.c_str(), 0700);
+    ::chmod(sessionDir().c_str(), 0700);
+    for (const auto& [name, content] : memory_) fsutil::writeFileAtomic(sessionDir() / name, content, 0600);
+    saveIndex();
+  }
+  memory_.clear();
+  persistent_ = true;
 }
 
 void ArtifactStore::saveIndex() const {
@@ -362,17 +397,22 @@ Artifact ArtifactStore::publish(const std::string& id, ArtifactVersion version, 
     version.bytes = content.size();
     if (version.title.empty()) version.title = target ? target->versions.back().title : std::string("Untitled");
 
-    std::error_code ec;
-    fs::create_directories(sessionDir(), ec);
-    ::chmod(dir_.c_str(), 0700);
-    ::chmod(sessionDir().c_str(), 0700);
-    fsutil::writeFileAtomic(sessionDir() / (newId + "." + std::to_string(version.version)), content, 0600);
+    const std::string name = newId + "." + std::to_string(version.version);
+    if (persistent_) {
+      std::error_code ec;
+      fs::create_directories(sessionDir(), ec);
+      ::chmod(dir_.c_str(), 0700);
+      ::chmod(sessionDir().c_str(), 0700);
+      fsutil::writeFileAtomic(sessionDir() / name, content, 0600);
+    } else {
+      memory_[name] = content;
+    }
     if (!target) {
       artifacts_.push_back(Artifact{newId, {}});
       target = &artifacts_.back();
     }
     target->versions.push_back(std::move(version));
-    saveIndex();
+    if (persistent_) saveIndex();
     copy = *target;
     callback = onPublish_;
   }
@@ -391,8 +431,14 @@ std::optional<ArtifactContent> ArtifactStore::read(const std::string& id, int ve
     if (a.id != id) continue;
     for (const auto& v : a.versions) {
       if (version != 0 ? v.version != version : &v != &a.versions.back()) continue;
+      const std::string name = a.id + "." + std::to_string(v.version);
+      if (!persistent_) {
+        const auto it = memory_.find(name);
+        if (it == memory_.end()) return std::nullopt;
+        return ArtifactContent{v, it->second};
+      }
       try {
-        return ArtifactContent{v, fsutil::readFile(sessionDir() / (a.id + "." + std::to_string(v.version)), 128u << 20)};
+        return ArtifactContent{v, fsutil::readFile(sessionDir() / name, 128u << 20)};
       } catch (const std::exception&) {
         return std::nullopt;
       }

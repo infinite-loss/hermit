@@ -73,6 +73,7 @@ App::App(Engine& engine, AppOptions options)
   std::vector<std::string> history;
   for (const auto& h : state["history"].items())
     if (h.isString()) history.push_back(h.asString());
+  savedHistory_ = history;
   editor_.setHistory(std::move(history));
   showThinking_ = state["thinking"].asBool(true);
   detailLevel_ = static_cast<int>(std::clamp<std::int64_t>(state["details"].asInt(0), 0, 2));
@@ -83,6 +84,7 @@ App::App(Engine& engine, AppOptions options)
     if (agents[i].name == wantedAgent) agentIndex_ = i;
 
   session_ = Session::create(engine_.root().string());
+  incognito_ = session_.incognito = options_.incognito;
   pickInitialModel();
   engine_.mcp().setOnChange([this] { post([this] { onMcpChanged(); }); });
   engine_.jobs().setOnChange([this] { post([] {}); });  // redraw: the footer counts them
@@ -214,7 +216,7 @@ void App::saveState() {
   state.set("theme", theme_->name).set("agent", agentName()).set("thinking", showThinking_).set("details", detailLevel_);
   if (model_.valid()) state.set("model", model_.str());
   Json history = Json::array();
-  const auto& h = editor_.history();
+  const auto& h = savedHistory_;  // not the editor's: that one also recalls what was typed incognito
   for (std::size_t i = h.size() > 100 ? h.size() - 100 : 0; i < h.size(); ++i) history.push(h[i]);
   state.set("history", std::move(history));
   engine_.saveState(state);
@@ -519,7 +521,10 @@ void App::acceptCompletion() {
 
 void App::submit() {
   const std::string text = str::trim(editor_.text());
-  if (text.empty()) return;
+  if (text.empty()) {
+    sendQueuedNow();
+    return;
+  }
   if (text[0] == '/' && text.find('\n') == std::string::npos) {
     const std::string name = text.substr(1, text.find(' ') == std::string::npos ? std::string::npos : text.find(' ') - 1);
     const bool known = std::any_of(commands_.begin(), commands_.end(), [&](const Command& c) { return c.matches(name); });
@@ -537,12 +542,13 @@ void App::submit() {
     }
   }
   editor_.addHistory(text);
+  if (!session_.incognito && (savedHistory_.empty() || savedHistory_.back() != text)) savedHistory_.push_back(text);
   editor_.clear();
   completion_ = Completion{};
   if (busy_) {
     std::lock_guard lock(queuedMutex_);
     queued_.push_back(text);
-    toast("Queued; the model gets it as soon as it can take a message");
+    toast("Queued: the model gets it after its current step. Press enter again to send it now");
     return;
   }
   startRun(text);
@@ -593,6 +599,7 @@ void App::registerCommands() {
          showThinking_ = !showThinking_;
          toast(showThinking_ ? "Reasoning shown" : "Reasoning hidden");
        }},
+      {"incognito", "Keep this session off the disk (again to save it after all)", U'i', true, [this] { toggleIncognito(); }},
       {"export", "Write the transcript to a markdown file", U'e', false, [this] { exportTranscript(); }},
       {"init", "Create or update AGENTS.md for this project", 0, true,
        [this] {
@@ -622,9 +629,27 @@ std::vector<UserInput> App::takeQueued() {
     std::lock_guard lock(queuedMutex_);
     for (auto& text : queued_) out.push_back({std::move(text), {}});
     queued_.clear();
+    sendNow_ = false;
   }
   for (const auto& input : out) post([this, text = input.text] { addUserBlock(text); });
   return out;
+}
+
+// On the worker thread, while a tool waits for a command.
+bool App::sendNowWanted() {
+  std::lock_guard lock(queuedMutex_);
+  return sendNow_ && !queued_.empty();
+}
+
+// Enter on the empty prompt during a run.
+void App::sendQueuedNow() {
+  if (!busy_) return;
+  {
+    std::lock_guard lock(queuedMutex_);
+    if (queued_.empty() || sendNow_) return;
+    sendNow_ = true;
+  }
+  toast("Sending now: a command the model is waiting for moves to the background");
 }
 
 void App::startRun(const std::string& text) {
@@ -645,7 +670,8 @@ void App::startRun(const std::string& text) {
   const CancelToken cancel = cancel_;
   const std::string agent = agentName();
   worker_ = std::thread([this, text, agent, model, cancel] {
-    AgentOutcome outcome = engine_.run(session_, text, agent, model, *listener_, cancel, {}, [this] { return takeQueued(); });
+    AgentOutcome outcome = engine_.run(session_, text, agent, model, *listener_, cancel, {}, [this] { return takeQueued(); },
+                                       [this] { return sendNowWanted(); });
     post([this, outcome] { finishRun(outcome); });
   });
 }
@@ -717,6 +743,7 @@ void App::startNextQueued(const AgentOutcome& outcome) {
   std::string next;
   {
     std::lock_guard lock(queuedMutex_);
+    sendNow_ = false;
     if (outcome.status == AgentOutcome::Status::Completed && !queued_.empty()) {
       next = std::move(queued_.front());
       queued_.pop_front();
@@ -736,6 +763,7 @@ void App::interrupt() {
 
 void App::newSession() {
   session_ = Session::create(engine_.root().string());
+  session_.incognito = incognito_;
   transcript_.clear();
   title_.clear();
   usage_ = Usage{};
@@ -755,6 +783,10 @@ void App::openSession(const std::string& id) {
     return;
   }
   session_ = std::move(*loaded);
+  if (incognito_) {
+    incognito_ = false;
+    toast("Incognito is off: this is a saved session, and it stays one", theme_->warning);
+  }
   title_ = session_.title;
   usage_ = session_.lastUsage;
   engine_.jobs().stopAll();
@@ -1059,6 +1091,30 @@ void App::compact() {
     AgentOutcome outcome = engine_.compact(session_, model, cancel);
     post([this, outcome] { finishRun(outcome); });
   });
+}
+
+// Incognito is a property of the session, and the disk always matches it:
+// switching it on takes away what was saved, switching it off saves everything.
+void App::toggleIncognito() {
+  const bool on = !session_.incognito;
+  try {
+    engine_.setIncognito(session_, on);
+  } catch (const std::exception& e) {
+    toast(e.what(), theme_->error);
+    return;
+  }
+  incognito_ = on;
+  if (!on) {
+    toast(session_.messages.empty() ? "Incognito off: sessions are saved again" : "Incognito off: this session is saved again");
+    return;
+  }
+  // The prompts of this session leave the saved prompt history as well.
+  const std::vector<std::string> prompts = Engine::promptsOf(session_);
+  std::erase_if(savedHistory_, [&](const std::string& h) { return std::find(prompts.begin(), prompts.end(), h) != prompts.end(); });
+  saveState();
+  toast(session_.messages.empty() ? "Incognito on: sessions and prompts are not saved until you turn it off with /incognito"
+                                  : "Incognito on: this session was removed from the disk and is not saved until you turn it off with /incognito",
+        theme_->warning);
 }
 
 void App::exportTranscript() {
